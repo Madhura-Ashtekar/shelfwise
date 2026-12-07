@@ -1,0 +1,9 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+sqlalchemy==2.0.40
+psycopg[binary]==3.2.9
+alembic==1.15.2
+pydantic==2.11.4
+pydantic-settings==2.9.1
+argon2-cffi==23.1.0
+anthropic>=0.75.0

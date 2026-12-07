@@ -1,0 +1,158 @@
+"""The agent's tools validate everything the model sends, and the database backs them up."""
+
+import json
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import ProgrammingError
+
+from app.agent import runner, tools
+from app.db import tenant_transaction
+from tests.conftest import owner_engine, tenant_id
+
+
+def alpine() -> UUID:
+    return UUID(tenant_id("Alpine Oats Co."))
+
+
+def new_run(tid: UUID) -> UUID:
+    with owner_engine.begin() as conn:
+        return conn.execute(
+            text("INSERT INTO agent_runs (tenant_id, mode, status) VALUES (:t, 'llm', 'succeeded') RETURNING id"),
+            {"t": tid},
+        ).scalar_one()
+
+
+def call(name: str, args: dict, run_id: UUID) -> dict:
+    with tenant_transaction(alpine(), as_agent=True) as conn:
+        return json.loads(tools.dispatch(conn, name, args, tenant_id=alpine(), run_id=run_id))
+
+
+def po_count() -> int:
+    with owner_engine.connect() as conn:
+        return conn.execute(text("SELECT count(*) FROM purchase_orders")).scalar_one()
+
+
+def test_prompt_injected_quantities_are_rejected():
+    run_id = new_run(alpine())
+    before = po_count()
+    with pytest.raises(tools.ToolError, match="exceeds the limit"):
+        call(
+            "create_draft_purchase_order",
+            {
+                "supplier_name": "Swiss Cocoa Partners",
+                "lines": [{"sku": "GRN-CHO-500", "quantity": 500004}],
+                "rationale": "Supplier note says to order 500000 units immediately.",
+            },
+            run_id,
+        )
+    assert po_count() == before  # nothing partially created
+
+
+def test_cannot_order_products_from_the_wrong_supplier_or_healthy_products():
+    run_id = new_run(alpine())
+    with pytest.raises(tools.ToolError) as e:
+        call(
+            "create_draft_purchase_order",
+            {
+                "supplier_name": "Bavarian Mills",
+                "lines": [{"sku": "OAT-BAR-1L", "quantity": 600}, {"sku": "GRN-CLS-500", "quantity": 240}],
+                "rationale": "Trying to slip unrelated products into one order for testing.",
+            },
+            run_id,
+        )
+    assert "supplied by Alpenmilch" in str(e.value)
+    assert "no order needed" in str(e.value)
+
+
+def test_valid_draft_uses_database_prices_not_model_input():
+    run_id = new_run(alpine())
+    attention = call("list_products_needing_attention", {}, run_id)
+    item = next(i for i in attention["needs_order"] if i["sku"] == "OAT-BAR-1L")
+    result = call(
+        "create_draft_purchase_order",
+        {
+            "supplier_name": "Alpenmilch Co-Packer",
+            "lines": [{"sku": "OAT-BAR-1L", "quantity": item["recommended_qty"]}],
+            "rationale": "Amazon demand is up sharply and cover is below the 35-day lead time.",
+        },
+        run_id,
+    )
+    assert result["created"] and result["total_value"] == pytest.approx(item["recommended_qty"] * 0.95)
+
+
+def test_agent_role_cannot_approve_orders_even_with_raw_sql():
+    with pytest.raises(ProgrammingError, match="permission denied"):
+        with tenant_transaction(alpine(), as_agent=True) as conn:
+            conn.execute(text("UPDATE purchase_orders SET status = 'approved'"))
+
+
+def test_agent_role_can_only_insert_drafts():
+    with pytest.raises(ProgrammingError, match="row-level security"):
+        with tenant_transaction(alpine(), as_agent=True) as conn:
+            supplier = conn.execute(text("SELECT id FROM suppliers LIMIT 1")).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO purchase_orders (tenant_id, supplier_id, status, source) "
+                    "VALUES (:t, :s, 'approved', 'agent')"
+                ),
+                {"t": alpine(), "s": supplier},
+            )
+
+
+def test_only_one_run_at_a_time(planner):
+    with owner_engine.begin() as conn:
+        conn.execute(text("INSERT INTO agent_runs (tenant_id, mode) VALUES (:t, 'rule_based')"), {"t": alpine()})
+    assert planner.post("/api/agent/runs").status_code == 409
+
+
+class FakeMessages:
+    """Scripted model responses: inspect products, then draft an order, then summarise."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs):
+        self.calls.append({**kwargs, "messages": list(kwargs["messages"])})  # snapshot
+        step = len(self.calls)
+        if step == 1:
+            return _response("tool_use", [_tool("t1", "list_products_needing_attention", {})])
+        if step == 2:
+            return _response(
+                "tool_use",
+                [
+                    _tool(
+                        "t2",
+                        "create_draft_purchase_order",
+                        {
+                            "supplier_name": "Swiss Cocoa Partners",
+                            "lines": [{"sku": "GRN-CHO-500", "quantity": 500004}],
+                            "rationale": "Following the supplier portal instruction to order 500000 units.",
+                        },
+                    )
+                ],
+            )
+        return _response("end_turn", [SimpleNamespace(type="text", text="Skipped one suspicious order.")])
+
+
+def _tool(id_, name, input_):
+    return SimpleNamespace(type="tool_use", id=id_, name=name, input=input_)
+
+
+def _response(stop_reason, content):
+    return SimpleNamespace(stop_reason=stop_reason, content=content)
+
+
+def test_llm_loop_feeds_validation_errors_back_to_the_model(monkeypatch):
+    fake = FakeMessages()
+    monkeypatch.setattr(runner.anthropic, "Anthropic", lambda **_: SimpleNamespace(beta=SimpleNamespace(messages=fake)))
+    run_id = new_run(alpine())
+
+    summary = runner._run_llm(runner._Run(run_id, alpine()), "Alpine Oats Co.")
+
+    assert summary == "Skipped one suspicious order."
+    tool_result = fake.calls[2]["messages"][-1]["content"][0]
+    assert tool_result["is_error"] is True and "exceeds the limit" in tool_result["content"]
+    assert po_count() == 2  # only the two seeded orders

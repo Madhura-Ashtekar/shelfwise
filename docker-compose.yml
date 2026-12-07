@@ -1,0 +1,40 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: shelfwise
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-app_password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+      - ./db/roles.sql:/docker-entrypoint-initdb.d/roles.sql.in:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d shelfwise"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./backend
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MIGRATION_DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/shelfwise
+      DATABASE_URL: postgresql+psycopg://app_user:${APP_DB_PASSWORD:-app_password}@db:5432/shelfwise
+      SEED_ON_START: ${SEED_ON_START:-true}
+      SEED_PASSWORD: ${SEED_PASSWORD:-shelfwise-demo}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      COOKIE_SECURE: "false" # set true behind HTTPS
+      CORS_ORIGINS: '["http://localhost:8080"]'
+
+  web:
+    build: ./frontend
+    depends_on: [api]
+    ports:
+      - "8080:80"
+
+volumes:
+  pgdata:
