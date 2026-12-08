@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type AgentRun, type TraceEntry } from "../api";
 import { useAuth } from "../auth";
+import { Markdown } from "../components/Markdown";
 import { dateTime } from "../format";
 import { useApi } from "../useApi";
 
@@ -93,7 +94,8 @@ export function AgentPage() {
               </h2>
               {run.summary && (
                 <div className="notice">
-                  <strong>Summary.</strong> {run.summary}{" "}
+                  <strong>Summary</strong>
+                  <Markdown text={run.summary} />
                   {run.drafts_created > 0 && <Link to="/purchase-orders?status=draft">Review drafts →</Link>}
                 </div>
               )}
@@ -130,7 +132,7 @@ function Step({ entry }: { entry: TraceEntry }) {
     return (
       <div className="step assistant">
         <strong>Agent</strong>
-        <div style={{ whiteSpace: "pre-wrap" }}>{entry.text}</div>
+        <Markdown text={entry.text ?? ""} />
       </div>
     );
   }

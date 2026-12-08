@@ -95,6 +95,14 @@ label { display: block; font-weight: 550; margin-bottom: 4px; font-size: 13px; }
 .demo-users button { display: block; width: 100%; text-align: left; margin-top: 6px; font-weight: 400; }
 
 /* agent trace */
+.md { line-height: 1.5; }
+.md p { margin: 6px 0; }
+.md-h { font-weight: 650; margin: 12px 0 4px; }
+.md-h:first-child { margin-top: 4px; }
+.md-list { margin: 4px 0 8px; }
+.md-li { position: relative; margin: 3px 0; }
+.md-marker { position: absolute; margin-left: -18px; width: 16px; color: var(--text-2); }
+.md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: rgba(0, 0, 0, 0.05); padding: 1px 4px; border-radius: 4px; }
 .trace { display: flex; flex-direction: column; gap: 10px; }
 .step { border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 12px; background: #fcfcfd; }
 .step.assistant { border-left-color: #6a4ce2; }
