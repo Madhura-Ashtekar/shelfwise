@@ -48,6 +48,25 @@ def start_agent_run(conn: DbConn, user: Planner, background: BackgroundTasks) ->
     return {"id": str(run["id"]), "mode": run["mode"], "status": "running", "fallback_reason": run["fallback_reason"]}
 
 
+@router.post("/runs/{run_id}/stop")
+def stop_agent_run(run_id: UUID, conn: DbConn, user: Planner) -> dict[str, str]:
+    """Stop a run. Drafts it already created stay for review; it creates no more."""
+    if not runner.stop_run(conn, run_id, user.label):
+        raise HTTPException(status.HTTP_409_CONFLICT, "This run is not running")
+    audit.record(
+        conn,
+        tenant_id=user.tenant_id,
+        actor_type="user",
+        actor_id=user.id,
+        actor_label=user.label,
+        action="agent_run.stopped",
+        entity_type="agent_run",
+        entity_id=run_id,
+        details={},
+    )
+    return {"id": str(run_id), "status": "failed"}
+
+
 @router.get("/runs")
 def list_agent_runs(conn: DbConn, user: User) -> list[dict[str, Any]]:
     runner.expire_stale_runs(conn)

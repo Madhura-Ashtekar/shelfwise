@@ -175,7 +175,7 @@ Free tiers have small daily quotas, so each workspace gets `AGENT_DAILY_AI_RUNS`
 ## Tests
 
 ```bash
-cd backend && pytest -q     # 44 tests, against a real Postgres
+cd backend && pytest -q     # 52 tests, against a real Postgres
 ```
 
 - **Unit:** forecasting, safety stock, reorder point, case-pack rounding, MOQ, status rules.

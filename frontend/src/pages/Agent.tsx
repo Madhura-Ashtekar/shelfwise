@@ -44,6 +44,18 @@ export function AgentPage() {
     }
   }
 
+  async function stopRun() {
+    if (!run) return;
+    setError(null);
+    try {
+      await api(`/api/agent/runs/${run.id}/stop`, { method: "POST" });
+      setRun(await api<AgentRun>(`/api/agent/runs/${run.id}`));
+      await reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not stop run");
+    }
+  }
+
   return (
     <>
       <div className="page-head">
@@ -55,9 +67,16 @@ export function AgentPage() {
           </div>
         </div>
         {can("planner") && (
-          <button className="primary" onClick={() => void start()} disabled={run?.status === "running"}>
-            {run?.status === "running" ? "Running…" : "Run planning review"}
-          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            {run?.status === "running" && (
+              <button className="danger" onClick={() => void stopRun()}>
+                Stop run
+              </button>
+            )}
+            <button className="primary" onClick={() => void start()} disabled={run?.status === "running"}>
+              {run?.status === "running" ? "Running…" : "Run planning review"}
+            </button>
+          </div>
         )}
       </div>
       {error && <div className="error">{error}</div>}

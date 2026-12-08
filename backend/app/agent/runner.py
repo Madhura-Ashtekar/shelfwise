@@ -12,6 +12,7 @@ The loops are written by hand (not SDK helpers) because every tool call must run
 tenant-scoped, agent-role transaction and be written to the run's trace as it happens.
 """
 
+import importlib
 import json
 import logging
 import time
@@ -20,20 +21,23 @@ from typing import Any
 from uuid import UUID
 
 import anthropic
-import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-
-try:  # google-genai sends requests through httpx2 (a fork of httpx); accept either.
-    import httpx2
-except ImportError:  # pragma: no cover
-    httpx2 = None
 from sqlalchemy import Connection, text
 
 from app.agent import tools
 from app.config import get_settings
 from app.db import tenant_transaction
+
+# google-genai sends requests through httpx2 (a fork of httpx). Neither is a direct dependency,
+# so import whichever is installed: the production image has httpx2 only.
+_http_modules = []
+for _name in ("httpx2", "httpx"):
+    try:
+        _http_modules.append(importlib.import_module(_name))
+    except ImportError:  # pragma: no cover
+        pass
 
 log = logging.getLogger(__name__)
 
@@ -69,13 +73,29 @@ GEMINI_REQUEST_TIMEOUT_MS = 45_000
 GEMINI_RUN_BUDGET_S = 150.0
 # A run still "running" after this long lost its process (restart, crash); mark it failed.
 STALE_RUN_MINUTES = 5
-_NETWORK_ERRORS = tuple(
-    cls for mod in (httpx, httpx2) if mod is not None for cls in (mod.TimeoutException, mod.ConnectError)
-)
+_NETWORK_ERRORS = tuple(cls for mod in _http_modules for cls in (mod.TimeoutException, mod.ConnectError))
 
 
 class AIQuotaExceeded(Exception):
     """The AI provider rejected a call for rate or quota reasons."""
+
+
+class RunStopped(Exception):
+    """A planner stopped the run; it is already in its final state."""
+
+
+def stop_run(conn: Connection, run_id: UUID, stopped_by: str) -> bool:
+    """Mark a running run as stopped. The worker notices before its next step. False if not running."""
+    return (
+        conn.execute(
+            text(
+                "UPDATE agent_runs SET status = 'failed', error = :error, finished_at = now() "
+                "WHERE id = :id AND status = 'running' RETURNING id"
+            ),
+            {"id": run_id, "error": f"Stopped by {stopped_by}"},
+        ).first()
+        is not None
+    )
 
 
 def expire_stale_runs(conn: Connection) -> None:
@@ -147,7 +167,14 @@ class _Run:
                 {"t": json.dumps(self.trace, default=str), "d": self.drafts, "id": self.id},
             )
 
+    def check_stopped(self) -> None:
+        with tenant_transaction(self.tenant_id) as conn:
+            status = conn.execute(text("SELECT status FROM agent_runs WHERE id = :id"), {"id": self.id}).scalar_one()
+        if status != "running":
+            raise RunStopped
+
     def call_tool(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
+        self.check_stopped()  # a stopped run creates no more drafts
         try:
             with tenant_transaction(self.tenant_id, as_agent=True) as conn:
                 result = tools.dispatch(conn, name, args, tenant_id=self.tenant_id, run_id=self.id)
@@ -166,7 +193,7 @@ class _Run:
                     """
                     UPDATE agent_runs SET status = :s, summary = :summary, error = :error,
                         trace = CAST(:t AS jsonb), drafts_created = :d, finished_at = now()
-                    WHERE id = :id
+                    WHERE id = :id AND status = 'running'
                     """
                 ),
                 {
@@ -206,6 +233,8 @@ def execute_run(
         else:
             summary = _run_rule_based(run, fallback_reason)
         run.finish("succeeded", summary=summary)
+    except RunStopped:
+        log.info("agent run %s was stopped", run_id)
     except Exception as e:  # noqa: BLE001 - the run must always end in a final state
         log.exception("agent run %s failed", run_id)
         run.finish("failed", error=f"{type(e).__name__}: {e}")
@@ -257,6 +286,7 @@ def _run_llm(run: _Run, tenant_name: str) -> str:
     ]
 
     for _ in range(settings.agent_max_turns):
+        run.check_stopped()
         try:
             response = _claude_turn(client, settings.agent_model, system, messages)
         except anthropic.RateLimitError as e:
@@ -361,6 +391,7 @@ def _run_gemini(run: _Run, tenant_name: str) -> str:
 
     started = time.monotonic()
     for _ in range(settings.agent_max_turns):
+        run.check_stopped()
         if time.monotonic() - started > GEMINI_RUN_BUDGET_S:
             raise AIQuotaExceeded(f"Gemini run took longer than {GEMINI_RUN_BUDGET_S:.0f}s")
         response = _gemini_turn(client, settings.gemini_model, contents, config)

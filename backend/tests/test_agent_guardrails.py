@@ -22,7 +22,7 @@ def alpine() -> UUID:
 def new_run(tid: UUID) -> UUID:
     with owner_engine.begin() as conn:
         return conn.execute(
-            text("INSERT INTO agent_runs (tenant_id, mode, status) VALUES (:t, 'llm', 'succeeded') RETURNING id"),
+            text("INSERT INTO agent_runs (tenant_id, mode, status) VALUES (:t, 'llm', 'running') RETURNING id"),
             {"t": tid},
         ).scalar_one()
 
@@ -296,3 +296,36 @@ def test_run_left_running_by_a_dead_process_is_expired_when_viewed(planner):
 
     assert run["status"] == "failed" and "Timed out" in run["error"]
     assert planner.post("/api/agent/runs").status_code == 202  # no longer blocks a new run
+
+
+def _running_run() -> UUID:
+    run_id = new_run(alpine())
+    with owner_engine.begin() as conn:
+        conn.execute(text("UPDATE agent_runs SET mode = 'rule_based' WHERE id = :id"), {"id": run_id})
+    return run_id
+
+
+def test_planner_can_stop_a_running_run(planner, viewer):
+    run_id = _running_run()
+    assert viewer.post(f"/api/agent/runs/{run_id}/stop").status_code == 403
+
+    assert planner.post(f"/api/agent/runs/{run_id}/stop").status_code == 200
+
+    run = planner.get(f"/api/agent/runs/{run_id}").json()
+    assert run["status"] == "failed" and run["error"].startswith("Stopped by planner@")
+    assert planner.post(f"/api/agent/runs/{run_id}/stop").status_code == 409  # already stopped
+    assert planner.post("/api/agent/runs").status_code == 202  # no longer blocks a new run
+
+
+def test_stopped_run_creates_no_more_drafts_and_stays_stopped():
+    run_id = _running_run()
+    with tenant_transaction(alpine()) as conn:
+        assert runner.stop_run(conn, run_id, "planner@alpineoats.test")
+    before = po_count()
+
+    runner.execute_run(run_id, alpine(), "Alpine Oats Co.", "rule_based")
+
+    assert po_count() == before
+    with owner_engine.connect() as conn:
+        row = conn.execute(text("SELECT status, error FROM agent_runs WHERE id = :id"), {"id": run_id}).one()
+    assert row.status == "failed" and row.error == "Stopped by planner@alpineoats.test"
