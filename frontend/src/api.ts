@@ -117,6 +117,7 @@ export interface PurchaseOrderLine {
   sku: string;
   name: string;
   quantity: number;
+  proposed_quantity: number | null; // what the agent proposed, for agent drafts
   unit_cost: number;
   case_pack: number;
   moq: number;
@@ -154,8 +155,104 @@ export interface AgentRun {
   started_at: string;
   finished_at: string | null;
   triggered_by_email: string | null;
+  prompt_version: string | null;
+  llm_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  thinking_tokens: number;
   trace?: TraceEntry[];
+  drafts?: RunDraft[];
+  feedback?: RunFeedback[];
 }
+
+export type DraftOutcome = "accepted" | "edited" | "rejected" | "pending";
+
+export interface RunDraft {
+  id: string;
+  po_number: number;
+  supplier_name: string;
+  status: PoStatus;
+  outcome: DraftOutcome;
+  decision_note: string | null;
+  lines: { sku: string; proposed: number; final: number }[];
+}
+
+export interface RunFeedback {
+  user_id: string;
+  user_email: string;
+  rating: "up" | "down";
+  reasons: string[];
+  comment: string;
+  updated_at: string;
+}
+
+export interface HistoryRun {
+  id: string;
+  started_at: string;
+  triggered_by_email: string | null;
+  status: AgentRun["status"];
+  mode: AgentRun["mode"];
+  model: string | null;
+  prompt_version: string | null;
+  version: string;
+  seconds: number | null;
+  llm_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number | null;
+  drafts: number;
+  outcomes: Record<DraftOutcome, number>;
+  thumbs_up: number;
+  thumbs_down: number;
+}
+
+export interface EvalScore {
+  pass_rate: number;
+  ci: [number, number];
+  cases: number;
+  all_cases: number;
+  runs: number;
+  date: string;
+}
+
+export interface VersionSummary {
+  version: string;
+  mode: AgentRun["mode"];
+  model: string | null;
+  prompt_version: string | null;
+  runs: number;
+  failed: number;
+  first_run: string;
+  last_run: string;
+  median_seconds: number | null;
+  avg_cost_usd: number | null;
+  drafts: number;
+  decided: number;
+  accepted_share: number | null;
+  edited_share: number | null;
+  rejected_share: number | null;
+  avg_quantity_change: number | null;
+  thumbs_up: number;
+  thumbs_down: number;
+  approval_rating: number | null;
+  eval: EvalScore | null;
+}
+
+export interface AgentHistory {
+  versions: VersionSummary[];
+  runs: HistoryRun[];
+}
+
+// Reasons a planner can give for a thumbs down (the API accepts exactly these codes).
+export const FEEDBACK_REASONS: Record<string, string> = {
+  wrong_quantity: "Wrong quantities",
+  unneeded_order: "Ordered something not needed",
+  missed_product: "Missed a product",
+  missed_context: "Missed supplier context",
+  unclear_rationale: "Rationale unclear",
+  false_alarm: "Flagged something harmless",
+  too_slow: "Too slow",
+};
 
 export interface AuditEntry {
   id: string;

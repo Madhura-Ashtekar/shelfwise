@@ -7,12 +7,14 @@ from sqlalchemy.exc import IntegrityError
 
 from app.agent import runner
 from app.deps import DbConn, Planner, User
-from app.services import audit
+from app.schemas import RunFeedbackRequest
+from app.services import agent_feedback, audit
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 
 RUN_COLUMNS = (
     "r.id, r.status, r.mode, r.model, r.summary, r.error, r.drafts_created, r.started_at, r.finished_at, "
+    "r.prompt_version, r.llm_calls, r.input_tokens, r.output_tokens, r.thinking_tokens, "
     "u.email AS triggered_by_email"
 )
 
@@ -95,7 +97,54 @@ def get_agent_run(run_id: UUID, conn: DbConn, user: User) -> dict[str, Any]:
     )
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found")
-    return _out(row)
+    out = _out(row)
+    out["drafts"] = agent_feedback.draft_outcomes(conn, [run_id]).get(str(run_id), [])
+    out["feedback"] = agent_feedback.feedback_for(conn, [run_id]).get(str(run_id), [])
+    return out
+
+
+@router.put("/runs/{run_id}/feedback")
+def rate_agent_run(run_id: UUID, body: RunFeedbackRequest, conn: DbConn, user: Planner) -> dict[str, Any]:
+    """A planner's verdict on a run. One per planner per run; sending again replaces it."""
+    run = conn.execute(text("SELECT status FROM agent_runs WHERE id = :id"), {"id": run_id}).one_or_none()
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found")
+    if run.status == "running":
+        raise HTTPException(status.HTTP_409_CONFLICT, "Wait for the run to finish before rating it")
+    reasons = sorted(set(body.reasons)) if body.rating == "down" else []
+    agent_feedback.save_feedback(conn, user.tenant_id, run_id, user.id, body.rating, reasons, body.comment.strip())
+    audit.record(
+        conn,
+        tenant_id=user.tenant_id,
+        actor_type="user",
+        actor_id=user.id,
+        actor_label=user.label,
+        action="agent_run.rated",
+        entity_type="agent_run",
+        entity_id=run_id,
+        details={"rating": body.rating, "reasons": reasons},
+    )
+    return {"feedback": agent_feedback.feedback_for(conn, [run_id]).get(str(run_id), [])}
+
+
+@router.get("/history")
+def agent_history(conn: DbConn, user: User) -> dict[str, Any]:
+    """Every run with its version, cost and what planners did with it, plus a rollup per version."""
+    runner.expire_stale_runs(conn)
+    runs = conn.execute(
+        text(
+            f"SELECT {RUN_COLUMNS} FROM agent_runs r LEFT JOIN users u ON u.id = r.triggered_by "
+            "ORDER BY r.started_at DESC LIMIT 500"
+        )
+    ).mappings()
+    runs = [dict(r) for r in runs]
+    drafts = agent_feedback.draft_outcomes(conn)
+    feedback = agent_feedback.feedback_for(conn)
+    rows = [agent_feedback.run_row(r, drafts.get(str(r["id"]), []), feedback.get(str(r["id"]), [])) for r in runs]
+    return {
+        "versions": agent_feedback.version_summary(rows, drafts),
+        "runs": rows,
+    }
 
 
 def _out(row: Any) -> dict[str, Any]:

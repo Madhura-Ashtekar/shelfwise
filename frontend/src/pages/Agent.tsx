@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { api, type AgentRun, type TraceEntry } from "../api";
+import { Link, useSearchParams } from "react-router-dom";
+import { api, FEEDBACK_REASONS, type AgentRun, type RunDraft, type RunFeedback, type TraceEntry } from "../api";
 import { useAuth } from "../auth";
 import { Markdown } from "../components/Markdown";
 import { dateTime } from "../format";
@@ -9,7 +9,9 @@ import { useApi } from "../useApi";
 export function AgentPage() {
   const { can } = useAuth();
   const { data: runs, reload } = useApi<AgentRun[]>("/api/agent/runs");
-  const [selected, setSelected] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
+  const selected = params.get("run");
+  const setSelected = (id: string) => setParams({ run: id });
   const [run, setRun] = useState<AgentRun | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -92,6 +94,15 @@ export function AgentPage() {
                 <span className="badge">{run.status}</span>{" "}
                 <span className="badge">{run.mode === "llm" ? run.model : "rule-based"}</span>
               </h2>
+              {run.llm_calls > 0 && (
+                <p className="muted small">
+                  Prompt {run.prompt_version} · {run.llm_calls} model calls ·{" "}
+                  {run.input_tokens.toLocaleString()} tokens in,{" "}
+                  {(run.output_tokens + run.thinking_tokens).toLocaleString()} out
+                  {run.finished_at &&
+                    ` · ${Math.round((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000)} s`}
+                </p>
+              )}
               {run.summary && (
                 <div className="notice">
                   <strong>Summary</strong>
@@ -100,6 +111,13 @@ export function AgentPage() {
                 </div>
               )}
               {run.error && <div className="error">{run.error}</div>}
+              {run.status !== "running" && (
+                <>
+                  <Decisions drafts={run.drafts ?? []} />
+                  <Feedback run={run} onSaved={(feedback) => setRun({ ...run, feedback })} />
+                </>
+              )}
+              <h3>Steps</h3>
               <div className="trace">
                 {(run.trace ?? []).map((t, i) => <Step key={i} entry={t} />)}
                 {run.status === "running" && <p className="muted">Working…</p>}
@@ -109,6 +127,9 @@ export function AgentPage() {
         </div>
         <div className="card">
           <h2>Recent runs</h2>
+          <p className="small">
+            <Link to="/agent/history">Full history by model and prompt version →</Link>
+          </p>
           <table>
             <tbody>
               {runs?.map((r) => (
@@ -124,6 +145,147 @@ export function AgentPage() {
         </div>
       </div>
     </>
+  );
+}
+
+const OUTCOME_LABEL: Record<RunDraft["outcome"], string> = {
+  accepted: "approved as proposed",
+  edited: "approved after edits",
+  rejected: "rejected",
+  pending: "awaiting review",
+};
+
+function Decisions({ drafts }: { drafts: RunDraft[] }) {
+  if (drafts.length === 0) return null;
+  return (
+    <div className="decisions">
+      <strong>What planners did with its drafts</strong>
+      <table>
+        <tbody>
+          {drafts.map((d) => (
+            <tr key={d.id}>
+              <td>
+                <Link to={`/purchase-orders/${d.id}`}>PO-{d.po_number}</Link>
+                <div className="muted small">{d.supplier_name}</div>
+              </td>
+              <td>
+                <span className={`badge outcome-${d.outcome}`}>{OUTCOME_LABEL[d.outcome]}</span>
+                {d.decision_note && <div className="muted small">“{d.decision_note}”</div>}
+              </td>
+              <td className="small">
+                {d.lines
+                  .filter((l) => l.proposed !== l.final)
+                  .map((l) => (
+                    <div key={l.sku}>
+                      <span className="mono">{l.sku}</span> {l.proposed.toLocaleString()} →{" "}
+                      {l.final.toLocaleString()}
+                    </div>
+                  ))}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function Feedback({ run, onSaved }: { run: AgentRun; onSaved: (f: RunFeedback[]) => void }) {
+  const { user, can } = useAuth();
+  const all = run.feedback ?? [];
+  const mine = all.find((f) => f.user_id === user?.id);
+  const others = all.filter((f) => f.user_id !== user?.id);
+  const [rating, setRating] = useState<"up" | "down" | null>(mine?.rating ?? null);
+  const [reasons, setReasons] = useState<string[]>(mine?.reasons ?? []);
+  const [comment, setComment] = useState(mine?.comment ?? "");
+  const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
+  const [error, setError] = useState<string | null>(null);
+
+  // Show the saved rating again when another run is selected.
+  useEffect(() => {
+    setRating(mine?.rating ?? null);
+    setReasons(mine?.reasons ?? []);
+    setComment(mine?.comment ?? "");
+    setState("idle");
+  }, [run.id]);
+
+  async function save() {
+    if (!rating) return;
+    setState("saving");
+    setError(null);
+    try {
+      const r = await api<{ feedback: RunFeedback[] }>(`/api/agent/runs/${run.id}/feedback`, {
+        method: "PUT",
+        body: { rating, reasons: rating === "down" ? reasons : [], comment },
+      });
+      onSaved(r.feedback);
+      setState("saved");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save feedback");
+      setState("idle");
+    }
+  }
+
+  const toggle = (code: string) =>
+    setReasons(reasons.includes(code) ? reasons.filter((c) => c !== code) : [...reasons, code]);
+
+  return (
+    <div className="feedback">
+      {can("planner") && (
+        <>
+          <strong>Was this run useful?</strong>
+          <div className="tabs" style={{ marginTop: 8 }}>
+            <button className={rating === "up" ? "on" : ""} aria-pressed={rating === "up"}
+                    onClick={() => { setRating("up"); setState("idle"); }}>
+              👍 Useful
+            </button>
+            <button className={rating === "down" ? "on" : ""} aria-pressed={rating === "down"}
+                    onClick={() => { setRating("down"); setState("idle"); }}>
+              👎 Not useful
+            </button>
+          </div>
+          {rating === "down" && (
+            <div className="tabs" aria-label="What went wrong">
+              {Object.entries(FEEDBACK_REASONS).map(([code, label]) => (
+                <button key={code} className={reasons.includes(code) ? "on" : ""}
+                        aria-pressed={reasons.includes(code)}
+                        onClick={() => { toggle(code); setState("idle"); }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {rating && (
+            <>
+              <div className="field">
+                <label htmlFor="feedback-comment">Comment (optional)</label>
+                <input id="feedback-comment" value={comment} maxLength={2000}
+                       placeholder="e.g. Ignored the Alpenmilch shutdown"
+                       onChange={(e) => { setComment(e.target.value); setState("idle"); }} />
+              </div>
+              <div className="actions">
+                <button className="primary" disabled={state === "saving"} onClick={() => void save()}>
+                  {mine ? "Update feedback" : "Save feedback"}
+                </button>
+                {state === "saved" && <span className="muted small" style={{ alignSelf: "center" }}>Saved</span>}
+              </div>
+            </>
+          )}
+          {error && <div className="error">{error}</div>}
+        </>
+      )}
+      {others.length > 0 && (
+        <div className="small" style={{ marginTop: 10 }}>
+          {others.map((f) => (
+            <div key={f.user_id}>
+              {f.rating === "up" ? "👍" : "👎"} <strong>{f.user_email}</strong>
+              {f.reasons.length > 0 && ` · ${f.reasons.map((c) => FEEDBACK_REASONS[c] ?? c).join(", ")}`}
+              {f.comment && <span className="muted"> · “{f.comment}”</span>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -46,3 +46,15 @@ class LineUpdate(Strict):
 class UpdateLinesRequest(Strict):
     version: int = Field(ge=1)
     lines: list[LineUpdate] = Field(min_length=1, max_length=50)
+
+
+FeedbackReason = Literal[
+    "wrong_quantity", "unneeded_order", "missed_product", "missed_context", "unclear_rationale", "false_alarm",
+    "too_slow",
+]  # fmt: skip
+
+
+class RunFeedbackRequest(Strict):
+    rating: Literal["up", "down"]
+    reasons: list[FeedbackReason] = Field(default_factory=list, max_length=7)
+    comment: str = Field(default="", max_length=2000)

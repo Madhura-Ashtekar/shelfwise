@@ -13,7 +13,10 @@ export function Layout() {
           Dashboard
         </NavLink>
         <NavLink to="/purchase-orders">Purchase orders</NavLink>
-        <NavLink to="/agent">Planning agent</NavLink>
+        <NavLink to="/agent" end>
+          Planning agent
+        </NavLink>
+        <NavLink to="/agent/history">Run history</NavLink>
         {can("admin") && <NavLink to="/audit-log">Audit log</NavLink>}
         <div className="spacer" />
         <div className="userbox">

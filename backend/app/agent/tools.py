@@ -226,8 +226,9 @@ def create_draft_purchase_order(
         conn.execute(
             text(
                 """
-                INSERT INTO purchase_order_lines (tenant_id, purchase_order_id, product_id, quantity, unit_cost)
-                VALUES (:tenant_id, :po_id, :product_id, :qty, :unit_cost)
+                INSERT INTO purchase_order_lines
+                    (tenant_id, purchase_order_id, product_id, quantity, proposed_quantity, unit_cost)
+                VALUES (:tenant_id, :po_id, :product_id, :qty, :qty, :unit_cost)
                 """
             ),
             {

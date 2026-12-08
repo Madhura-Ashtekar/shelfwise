@@ -122,6 +122,9 @@ export function PurchaseOrderPage() {
                   ) : (
                     num(l.quantity)
                   )}
+                  {l.proposed_quantity !== null && l.proposed_quantity !== l.quantity && (
+                    <div className="muted small">agent proposed {num(l.proposed_quantity)}</div>
+                  )}
                 </td>
                 <td className="num">{price(l.unit_cost)}</td>
                 <td className="num">{money((qty[l.id] ?? l.quantity) * l.unit_cost)}</td>

@@ -76,7 +76,7 @@ def get_order(conn: Connection, po_id: UUID) -> dict[str, Any]:
     lines = conn.execute(
         text(
             """
-            SELECT l.id, l.product_id, p.sku, p.name, l.quantity, l.unit_cost, p.case_pack, p.moq,
+            SELECT l.id, l.product_id, p.sku, p.name, l.quantity, l.proposed_quantity, l.unit_cost, p.case_pack, p.moq,
                    l.quantity * l.unit_cost AS line_value
             FROM purchase_order_lines l JOIN products p ON p.id = l.product_id
             WHERE l.purchase_order_id = :id ORDER BY p.sku

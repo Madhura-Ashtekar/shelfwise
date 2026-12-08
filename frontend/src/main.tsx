@@ -4,6 +4,7 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthProvider, useAuth } from "./auth";
 import { Layout } from "./components/Layout";
 import { AgentPage } from "./pages/Agent";
+import { AgentHistoryPage } from "./pages/AgentHistory";
 import { AuditLogPage } from "./pages/AuditLog";
 import { DashboardPage } from "./pages/Dashboard";
 import { LoginPage } from "./pages/Login";
@@ -31,6 +32,7 @@ function App() {
         <Route path="purchase-orders" element={<PurchaseOrdersPage />} />
         <Route path="purchase-orders/:id" element={<PurchaseOrderPage />} />
         <Route path="agent" element={<AgentPage />} />
+        <Route path="agent/history" element={<AgentHistoryPage />} />
         <Route path="audit-log" element={<AuditLogPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
