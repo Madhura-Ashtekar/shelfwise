@@ -14,6 +14,7 @@ tenant-scoped, agent-role transaction and be written to the run's trace as it ha
 
 import json
 import logging
+import time
 from datetime import date
 from typing import Any
 from uuid import UUID
@@ -52,6 +53,10 @@ If a tool returns an error, read it and either correct the call or skip that ord
 
 Finish with a short summary for the planner: drafts created, what you skipped and why, and \
 anything that needs a human (overstock, suspicious supplier notes)."""
+
+
+# Seconds to wait before the single retry of a busy (503) or rate-limited (429) Gemini call.
+GEMINI_RETRY_DELAY_S = 3.0
 
 
 class AIQuotaExceeded(Exception):
@@ -173,9 +178,9 @@ def execute_run(
                 summary = _run_gemini(run, tenant_name) if provider == "gemini" else _run_llm(run, tenant_name)
             except AIQuotaExceeded as e:
                 # Drafts the model already created stay; the rule-based pass skips their suppliers.
-                note = f"AI quota reached ({e}). Finishing with the rule-based planner."
+                note = f"AI provider unavailable ({e}). Finishing with the rule-based planner."
                 run.add({"type": "assistant", "text": note})
-                summary = _run_rule_based(run, "the AI provider's quota ran out")
+                summary = _run_rule_based(run, "the AI provider was out of quota or unavailable")
         else:
             summary = _run_rule_based(run, fallback_reason)
         run.finish("succeeded", summary=summary)
@@ -274,6 +279,27 @@ def _claude_turn(client: anthropic.Anthropic, model: str, system: str, messages:
     )
 
 
+def _gemini_turn(
+    client: genai.Client, model: str, contents: list[genai_types.Content], config: genai_types.GenerateContentConfig
+) -> genai_types.GenerateContentResponse:
+    """One generate_content call, retried once if the model is busy or rate-limited.
+
+    429 is a free-tier per-minute or per-day limit, 402 means the key's project has billing
+    attached but no credit left, and 503 means the model is overloaded. If the retry fails too,
+    the run finishes with the rule-based planner instead of failing.
+    """
+    for attempt in range(2):
+        try:
+            return client.models.generate_content(model=model, contents=contents, config=config)
+        except genai_errors.APIError as e:
+            if e.code not in (402, 429, 503):
+                raise
+            if attempt == 1 or e.code == 402:
+                raise AIQuotaExceeded(f"Gemini {e.code} {e.status or ''}".strip()) from e
+            time.sleep(GEMINI_RETRY_DELAY_S)
+    raise AssertionError("unreachable")
+
+
 def _gemini_tools() -> list[genai_types.Tool]:
     """The same three tools and JSON schemas the Claude agent gets."""
     return [
@@ -304,14 +330,7 @@ def _run_gemini(run: _Run, tenant_name: str) -> str:
     ]
 
     for _ in range(settings.agent_max_turns):
-        try:
-            response = client.models.generate_content(model=settings.gemini_model, contents=contents, config=config)
-        except genai_errors.APIError as e:
-            # 429: free-tier rate/daily limit. 402: the key's project has billing
-            # attached but no prepaid credits left. Either way, finish rule-based.
-            if e.code in (402, 429):
-                raise AIQuotaExceeded("Gemini quota or credits exhausted") from e
-            raise
+        response = _gemini_turn(client, settings.gemini_model, contents, config)
         candidate = response.candidates[0] if response.candidates else None
         if candidate is None or candidate.content is None:
             reason = candidate.finish_reason if candidate else "no candidates"
@@ -336,6 +355,6 @@ def _run_gemini(run: _Run, tenant_name: str) -> str:
                     name=call.name or "", id=call.id, response={"error": output} if is_error else {"result": output}
                 )
             )
-        contents.append(genai_types.Content(role="tool", parts=results))
+        contents.append(genai_types.Content(role="user", parts=results))
 
     raise RuntimeError(f"Stopped after {settings.agent_max_turns} turns without finishing.")

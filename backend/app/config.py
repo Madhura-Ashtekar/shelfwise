@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     agent_model: str = "claude-opus-5-5"
     gemini_api_key: str | None = None  # Google AI Studio key: has a free tier
-    gemini_model: str = "gemini-3.6-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     agent_max_turns: int = 12
     # AI-powered runs per workspace per day (0 = unlimited). Protects free-tier quotas and
     # spend; once reached, runs fall back to the rule-based planner.

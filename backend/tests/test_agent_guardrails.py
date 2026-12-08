@@ -207,16 +207,21 @@ def test_gemini_loop_feeds_validation_errors_back_to_the_model(monkeypatch):
     summary = runner._run_gemini(runner._Run(run_id, alpine()), "Alpine Oats Co.")
 
     assert summary == "Skipped one suspicious order."
+    assert fake.calls[2][-1].role == "user"  # Gemini rejects role="tool" for function responses
     response = fake.calls[2][-1].parts[0].function_response
     assert response.id == "c2" and "exceeds the limit" in response.response["error"]
     assert po_count() == 2  # only the two seeded orders
 
 
-@pytest.mark.parametrize("code", [402, 429])
+@pytest.mark.parametrize("code", [402, 429, 503])
 def test_gemini_quota_error_falls_back_to_rule_based(monkeypatch, code):
+    monkeypatch.setattr(runner, "GEMINI_RETRY_DELAY_S", 0)
+    calls = []
+
     class Exhausted:
         def generate_content(self, **_):
-            raise genai_errors.ClientError(code, {"error": {"message": "quota", "status": "RESOURCE_EXHAUSTED"}})
+            calls.append(1)
+            raise genai_errors.APIError(code, {"error": {"message": "quota", "status": "RESOURCE_EXHAUSTED"}})
 
     _with_gemini(monkeypatch, Exhausted())
     run_id = new_run(alpine())
@@ -224,7 +229,8 @@ def test_gemini_quota_error_falls_back_to_rule_based(monkeypatch, code):
 
     with owner_engine.connect() as conn:
         row = conn.execute(text("SELECT status, summary FROM agent_runs WHERE id = :id"), {"id": run_id}).one()
-    assert row.status == "succeeded" and "quota ran out" in row.summary
+    assert row.status == "succeeded" and "out of quota or unavailable" in row.summary
+    assert len(calls) == (1 if code == 402 else 2)  # busy/rate-limited calls get one retry
     assert po_count() == 4  # the rule-based planner still drafted both orders
 
 

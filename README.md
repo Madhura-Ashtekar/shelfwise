@@ -12,7 +12,7 @@ I built it to work through the core problems of supply-chain planning software: 
 
 ## Try it
 
-**Live demo:** _link added after the first deploy_ (free hosting, so the first request after a quiet spell takes about a minute while the server wakes up).
+**Live demo:** https://shelfwise-ne2e.onrender.com (free hosting, so the first request after a quiet spell takes about a minute while the server wakes up).
 
 - **Create a free workspace** from the sign-in page. You get your own company with a sample catalog and six months of sales history, isolated from everyone else by row-level security.
 - Or sign in with one of the shared demo accounts in the table below (password `shelfwise-demo`).
@@ -147,7 +147,7 @@ The agent gets three tools and nothing else: no SQL, no web, no shell.
 | Provider | When | Notes |
 |---|---|---|
 | Claude (`claude-opus-5-5`) | `ANTHROPIC_API_KEY` set | Medium effort, server-side refusal fallbacks |
-| Gemini (`GEMINI_MODEL`, default `gemini-3.6-flash`) | `GEMINI_API_KEY` set, no Anthropic key | Free tier via Google AI Studio; the same three tools and JSON schemas |
+| Gemini (`GEMINI_MODEL`, default `gemini-3.5-flash-lite`) | `GEMINI_API_KEY` set, no Anthropic key | Free tier via Google AI Studio; the same three tools and JSON schemas |
 | Rule-based | no key, or a quota is used up | Deterministic; drafts the engine's recommendation |
 
 Free tiers have small daily quotas, so each workspace gets `AGENT_DAILY_AI_RUNS` AI runs a day (default 5). After that, runs fall back to the rule-based planner and say so in the summary. If the provider returns `429` mid-run, the run keeps the drafts the model already made and finishes rule-based instead of failing. Both paths are tested.
