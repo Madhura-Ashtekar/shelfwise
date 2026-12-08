@@ -212,10 +212,11 @@ def test_gemini_loop_feeds_validation_errors_back_to_the_model(monkeypatch):
     assert po_count() == 2  # only the two seeded orders
 
 
-def test_gemini_quota_error_falls_back_to_rule_based(monkeypatch):
+@pytest.mark.parametrize("code", [402, 429])
+def test_gemini_quota_error_falls_back_to_rule_based(monkeypatch, code):
     class Exhausted:
         def generate_content(self, **_):
-            raise genai_errors.ClientError(429, {"error": {"message": "quota", "status": "RESOURCE_EXHAUSTED"}})
+            raise genai_errors.ClientError(code, {"error": {"message": "quota", "status": "RESOURCE_EXHAUSTED"}})
 
     _with_gemini(monkeypatch, Exhausted())
     run_id = new_run(alpine())

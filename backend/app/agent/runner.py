@@ -307,8 +307,10 @@ def _run_gemini(run: _Run, tenant_name: str) -> str:
         try:
             response = client.models.generate_content(model=settings.gemini_model, contents=contents, config=config)
         except genai_errors.APIError as e:
-            if e.code == 429:
-                raise AIQuotaExceeded("Gemini free-tier limit") from e
+            # 429: free-tier rate/daily limit. 402: the key's project has billing
+            # attached but no prepaid credits left. Either way, finish rule-based.
+            if e.code in (402, 429):
+                raise AIQuotaExceeded("Gemini quota or credits exhausted") from e
             raise
         candidate = response.candidates[0] if response.candidates else None
         if candidate is None or candidate.content is None:
