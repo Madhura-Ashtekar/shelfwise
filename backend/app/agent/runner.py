@@ -20,9 +20,15 @@ from typing import Any
 from uuid import UUID
 
 import anthropic
+import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
+
+try:  # google-genai sends requests through httpx2 (a fork of httpx); accept either.
+    import httpx2
+except ImportError:  # pragma: no cover
+    httpx2 = None
 from sqlalchemy import Connection, text
 
 from app.agent import tools
@@ -57,10 +63,32 @@ anything that needs a human (overstock, suspicious supplier notes)."""
 
 # Seconds to wait before the single retry of a busy (503) or rate-limited (429) Gemini call.
 GEMINI_RETRY_DELAY_S = 3.0
+# The SDK waits forever by default; one hung request used to leave a run "running" for good.
+GEMINI_REQUEST_TIMEOUT_MS = 45_000
+# Wall-clock budget for the AI part of a run, after which the rule-based planner finishes it.
+GEMINI_RUN_BUDGET_S = 150.0
+# A run still "running" after this long lost its process (restart, crash); mark it failed.
+STALE_RUN_MINUTES = 5
+_NETWORK_ERRORS = tuple(
+    cls for mod in (httpx, httpx2) if mod is not None for cls in (mod.TimeoutException, mod.ConnectError)
+)
 
 
 class AIQuotaExceeded(Exception):
     """The AI provider rejected a call for rate or quota reasons."""
+
+
+def expire_stale_runs(conn: Connection) -> None:
+    """Fail runs whose process died before reaching a final state, so they stop blocking new runs
+    and the UI stops showing them as running. RLS scopes this to the caller's workspace."""
+    conn.execute(
+        text(
+            "UPDATE agent_runs SET status = 'failed', "
+            "error = 'Timed out: the server restarted or lost the run', finished_at = now() "
+            "WHERE status = 'running' AND started_at < now() - make_interval(mins => :mins)"
+        ),
+        {"mins": STALE_RUN_MINUTES},
+    )
 
 
 def start_run(conn: Connection, tenant_id: UUID, user_id: UUID) -> dict[str, Any]:
@@ -78,13 +106,7 @@ def start_run(conn: Connection, tenant_id: UUID, user_id: UUID) -> dict[str, Any
         if used >= settings.agent_daily_ai_runs:
             fallback_reason = f"This workspace has used its {settings.agent_daily_ai_runs} AI runs for today."
     mode = "llm" if fallback_reason is None else "rule_based"
-    # A run whose process died never reaches a final state; expire it so it cannot block new runs.
-    conn.execute(
-        text(
-            "UPDATE agent_runs SET status = 'failed', error = 'Timed out', finished_at = now() "
-            "WHERE status = 'running' AND started_at < now() - interval '15 minutes'"
-        )
-    )
+    expire_stale_runs(conn)
     row = conn.execute(
         text(
             """
@@ -285,12 +307,17 @@ def _gemini_turn(
     """One generate_content call, retried once if the model is busy or rate-limited.
 
     429 is a free-tier per-minute or per-day limit, 402 means the key's project has billing
-    attached but no credit left, and 503 means the model is overloaded. If the retry fails too,
+    attached but no credit left, and 503 means the model is overloaded. Timeouts and
+    connection errors are retried once too. If the retry fails too,
     the run finishes with the rule-based planner instead of failing.
     """
     for attempt in range(2):
         try:
             return client.models.generate_content(model=model, contents=contents, config=config)
+        except _NETWORK_ERRORS as e:
+            if attempt == 1:
+                raise AIQuotaExceeded("Gemini did not respond in time") from e
+            continue
         except genai_errors.APIError as e:
             if e.code not in (402, 429, 503):
                 raise
@@ -317,10 +344,13 @@ def _gemini_tools() -> list[genai_types.Tool]:
 def _run_gemini(run: _Run, tenant_name: str) -> str:
     """Same loop as _run_llm, on Google's Gemini API (free tier available)."""
     settings = get_settings()
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = genai.Client(
+        api_key=settings.gemini_api_key, http_options=genai_types.HttpOptions(timeout=GEMINI_REQUEST_TIMEOUT_MS)
+    )
     config = genai_types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT.format(tenant=tenant_name),
         tools=_gemini_tools(),
+        max_output_tokens=8192,
         # We execute tools ourselves, inside agent-role transactions.
         automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(disable=True),
     )
@@ -329,7 +359,10 @@ def _run_gemini(run: _Run, tenant_name: str) -> str:
         genai_types.Content(role="user", parts=[genai_types.Part.from_text(text=prompt)])
     ]
 
+    started = time.monotonic()
     for _ in range(settings.agent_max_turns):
+        if time.monotonic() - started > GEMINI_RUN_BUDGET_S:
+            raise AIQuotaExceeded(f"Gemini run took longer than {GEMINI_RUN_BUDGET_S:.0f}s")
         response = _gemini_turn(client, settings.gemini_model, contents, config)
         candidate = response.candidates[0] if response.candidates else None
         if candidate is None or candidate.content is None:

@@ -65,3 +65,14 @@ def test_unknown_fields_are_rejected():
     client = TestClient(app)
     r = client.post("/api/auth/login", json={"email": "a@b.test", "password": "x", "role": "admin"})
     assert r.status_code == 422
+
+
+def test_session_check_is_200_when_signed_out_and_returns_the_user_when_signed_in(planner):
+    anonymous = TestClient(app)
+    assert anonymous.get("/api/auth/session").status_code == 200
+    assert anonymous.get("/api/auth/session").json() == {"user": None}
+
+    anonymous.cookies.set("sw_session", "not-a-real-token")
+    assert anonymous.get("/api/auth/session").json() == {"user": None}
+
+    assert planner.get("/api/auth/session").json()["user"]["email"] == "planner@alpineoats.test"

@@ -245,3 +245,54 @@ def test_daily_ai_run_quota_falls_back_to_rule_based(planner, monkeypatch):
     assert first["mode"] == "llm" and first["fallback_reason"] is None
     second = planner.post("/api/agent/runs").json()
     assert second["mode"] == "rule_based" and "1 AI runs" in second["fallback_reason"]
+
+
+def test_gemini_request_that_hangs_falls_back_to_rule_based(monkeypatch):
+    import httpx2
+
+    calls = []
+
+    class Hangs:
+        def generate_content(self, **_):
+            calls.append(1)
+            raise httpx2.ReadTimeout("timed out")
+
+    _with_gemini(monkeypatch, Hangs())
+    run_id = new_run(alpine())
+    runner.execute_run(run_id, alpine(), "Alpine Oats Co.", "llm", "gemini")
+
+    with owner_engine.connect() as conn:
+        row = conn.execute(text("SELECT status, summary FROM agent_runs WHERE id = :id"), {"id": run_id}).one()
+    assert row.status == "succeeded" and "out of quota or unavailable" in row.summary
+    assert len(calls) == 2  # one retry, then the rule-based planner
+    assert po_count() == 4
+
+
+def test_gemini_client_has_a_request_timeout(monkeypatch):
+    seen = {}
+
+    def client(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(runner.genai, "Client", client)
+    with pytest.raises(RuntimeError, match="stop here"):
+        runner._run_gemini(runner._Run(new_run(alpine()), alpine()), "Alpine Oats Co.")
+    assert seen["http_options"].timeout == runner.GEMINI_REQUEST_TIMEOUT_MS
+
+
+def test_run_left_running_by_a_dead_process_is_expired_when_viewed(planner):
+    run_id = new_run(alpine())
+    with owner_engine.begin() as conn:  # still 'running' 6 minutes later, as if the server restarted mid-run
+        conn.execute(
+            text(
+                "UPDATE agent_runs SET status = 'running', finished_at = NULL, "
+                "started_at = now() - interval '6 minutes' WHERE id = :id"
+            ),
+            {"id": run_id},
+        )
+
+    run = planner.get(f"/api/agent/runs/{run_id}").json()
+
+    assert run["status"] == "failed" and "Timed out" in run["error"]
+    assert planner.post("/api/agent/runs").status_code == 202  # no longer blocks a new run

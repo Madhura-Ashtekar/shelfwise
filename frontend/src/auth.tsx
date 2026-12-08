@@ -26,8 +26,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setUnauthorizedHandler(() => setUser(null));
-    api<User>("/api/auth/me")
-      .then(setUser)
+    api<{ user: User | null }>("/api/auth/session")
+      .then((s) => setUser(s.user))
       .catch(() => setUser(null))
       .finally(() => setLoading(false));
   }, []);

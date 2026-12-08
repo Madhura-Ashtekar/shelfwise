@@ -50,6 +50,7 @@ def start_agent_run(conn: DbConn, user: Planner, background: BackgroundTasks) ->
 
 @router.get("/runs")
 def list_agent_runs(conn: DbConn, user: User) -> list[dict[str, Any]]:
+    runner.expire_stale_runs(conn)
     rows = conn.execute(
         text(
             f"SELECT {RUN_COLUMNS} FROM agent_runs r LEFT JOIN users u ON u.id = r.triggered_by "
@@ -61,6 +62,7 @@ def list_agent_runs(conn: DbConn, user: User) -> list[dict[str, Any]]:
 
 @router.get("/runs/{run_id}")
 def get_agent_run(run_id: UUID, conn: DbConn, user: User) -> dict[str, Any]:
+    runner.expire_stale_runs(conn)
     row = (
         conn.execute(
             text(

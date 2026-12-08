@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
 from app.db import set_tenant
-from app.deps import CSRF_COOKIE, SESSION_COOKIE, DbConn, User
+from app.deps import CSRF_COOKIE, SESSION_COOKIE, CurrentUser, DbConn, User, current_user
 from app.schemas import LoginRequest, SignupRequest, UserOut
 from app.security import LoginThrottle, hash_password, hash_token, new_token, verify_password
 from app.seed import TENANTS, seed_tenant
@@ -146,6 +146,23 @@ def logout(request: Request, response: Response, conn: DbConn, user: User) -> No
 
 @router.get("/me", response_model=UserOut)
 def me(user: User) -> UserOut:
+    return _user_out(user)
+
+
+@router.get("/session")
+def session(request: Request, conn: DbConn) -> dict[str, UserOut | None]:
+    """Who is signed in, if anyone. Always 200, so the app's startup check does not log a
+    401 error in the browser console for signed-out visitors."""
+    try:
+        user = current_user(request, conn)
+    except HTTPException as e:
+        if e.status_code != status.HTTP_401_UNAUTHORIZED:
+            raise
+        return {"user": None}
+    return {"user": _user_out(user)}
+
+
+def _user_out(user: CurrentUser) -> UserOut:
     return UserOut(
         id=user.id,
         email=user.email,
