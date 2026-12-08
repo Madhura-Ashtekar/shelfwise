@@ -9,7 +9,9 @@ import os
 
 os.environ.setdefault("MIGRATION_DATABASE_URL", "postgresql+psycopg://postgres:postgres@localhost:5432/shelfwise_test")
 os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://app_user:app_password@localhost:5432/shelfwise_test")
-os.environ["ANTHROPIC_API_KEY"] = ""  # tests never call the real API; the agent runs rule-based
+# Tests never call a real model API; the agent runs rule-based unless a test fakes a provider.
+os.environ["ANTHROPIC_API_KEY"] = ""
+os.environ["GEMINI_API_KEY"] = ""
 os.environ["SEED_PASSWORD"] = PASSWORD = "test-password"
 
 import pytest  # noqa: E402

@@ -16,6 +16,13 @@ class LoginRequest(Strict):
     password: str = Field(min_length=1, max_length=256)
 
 
+class SignupRequest(Strict):
+    company_name: str = Field(min_length=2, max_length=80)
+    full_name: str = Field(min_length=1, max_length=80)
+    email: str = Field(min_length=3, max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    password: str = Field(min_length=10, max_length=256)
+
+
 class UserOut(BaseModel):
     id: UUID
     email: str

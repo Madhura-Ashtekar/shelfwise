@@ -2,6 +2,7 @@
 
 Run as the schema owner (bypasses RLS):  python -m app.seed
 Wipes and recreates all data, so it refuses to run when ENV=production.
+`python -m app.seed --if-empty` only seeds a database with no tenants yet (safe on deploy).
 
 Scenario for "Alpine Oats Co." (the main demo tenant):
 - OAT-BAR-1L: Amazon demand jumped ~80% in the last two weeks -> critical.
@@ -16,9 +17,12 @@ import os
 import random
 import sys
 from datetime import date, timedelta
+from typing import Any
+from uuid import UUID
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import Connection, create_engine, text
 
+from app.config import normalize_db_url
 from app.security import hash_password
 
 HISTORY_DAYS = 180
@@ -28,6 +32,7 @@ CHANNELS = ("shopify", "amazon", "wholesale")
 TENANTS = [
     {
         "name": "Alpine Oats Co.",
+        "history": True,  # a couple of past purchase orders
         "users": [
             ("admin@alpineoats.test", "Alex Admin", "admin"),
             ("planner@alpineoats.test", "Pat Planner", "planner"),
@@ -88,9 +93,9 @@ def daily_units(rng: random.Random, base: float, channel: str, day: date, days_a
 
 
 def seed(owner_url: str, password: str) -> None:
-    engine = create_engine(owner_url)
+    """Wipe everything and load the demo tenants."""
+    engine = create_engine(normalize_db_url(owner_url))
     rng = random.Random(42)
-    today = date.today()
     pw_hash = hash_password(password)
 
     with engine.begin() as conn:
@@ -101,83 +106,102 @@ def seed(owner_url: str, password: str) -> None:
             )
         )
         for t in TENANTS:
-            tid = conn.execute(
-                text("INSERT INTO tenants (name) VALUES (:n) RETURNING id"), {"n": t["name"]}
-            ).scalar_one()
-            user_ids = {}
-            for email, name, role in t["users"]:
-                user_ids[role] = conn.execute(
-                    text(
-                        "INSERT INTO users (tenant_id, email, full_name, password_hash, role) "
-                        "VALUES (:t, :e, :n, :p, :r) RETURNING id"
-                    ),
-                    {"t": tid, "e": email, "n": name, "p": pw_hash, "r": role},
-                ).scalar_one()
-
-            supplier_ids = {}
-            for name, lead, notes in t["suppliers"]:
-                supplier_ids[name] = conn.execute(
-                    text(
-                        "INSERT INTO suppliers (tenant_id, name, lead_time_days, notes) "
-                        "VALUES (:t, :n, :l, :notes) RETURNING id"
-                    ),
-                    {"t": tid, "n": name, "l": lead, "notes": notes},
-                ).scalar_one()
-
-            product_ids = {}
-            for sku, name, cat, supplier, cost, pack, moq, bases, cover, scenario in t["products"]:
-                pid = conn.execute(
-                    text(
-                        "INSERT INTO products (tenant_id, sku, name, category, supplier_id, unit_cost, case_pack, moq) "
-                        "VALUES (:t, :sku, :n, :c, :s, :cost, :pack, :moq) RETURNING id"
-                    ),
-                    {
-                        "t": tid,
-                        "sku": sku,
-                        "n": name,
-                        "c": cat,
-                        "s": supplier_ids[supplier],
-                        "cost": cost,
-                        "pack": pack,
-                        "moq": moq,
-                    },
-                ).scalar_one()
-                product_ids[sku] = pid
-
-                rows, recent_total = [], 0
-                for days_ago in range(HISTORY_DAYS, 0, -1):
-                    day = today - timedelta(days=days_ago)
-                    for channel, base in zip(CHANNELS, bases, strict=True):
-                        units = daily_units(rng, base, channel, day, days_ago, scenario)
-                        if days_ago <= 28:
-                            recent_total += units
-                        if units:
-                            rows.append({"t": tid, "p": pid, "c": channel, "d": day, "u": units})
-                conn.execute(
-                    text(
-                        "INSERT INTO sales_daily (tenant_id, product_id, channel, day, units) "
-                        "VALUES (:t, :p, :c, :d, :u)"
-                    ),
-                    rows,
-                )
-
-                on_hand = round(recent_total / 28 * cover)
-                fba = round(on_hand * 0.3)
-                conn.execute(
-                    text(
-                        "INSERT INTO inventory_levels (tenant_id, product_id, location, on_hand) VALUES "
-                        "(:t, :p, 'warehouse', :w), (:t, :p, 'amazon_fba', :f)"
-                    ),
-                    {"t": tid, "p": pid, "w": on_hand - fba, "f": fba},
-                )
-
-            if t["name"] == "Alpine Oats Co.":
-                _seed_history(conn, tid, user_ids, supplier_ids, product_ids)
+            seed_tenant(conn, t, pw_hash, rng)
 
     print(f"Seeded {len(TENANTS)} tenants.")
 
 
-def _seed_history(conn, tid, user_ids, supplier_ids, product_ids) -> None:
+def seed_tenant(
+    conn: Connection,
+    t: dict[str, Any],
+    pw_hash: str,
+    rng: random.Random,
+    *,
+    tenant_id: UUID | None = None,
+) -> UUID:
+    """Insert one tenant with its users, catalog, sales history and stock.
+
+    Also used by self-service sign-up, which runs it as the restricted app_user inside the
+    new tenant's RLS context, so every row must carry that tenant's id.
+    """
+    today = date.today()
+    tid = conn.execute(
+        text("INSERT INTO tenants (id, name) VALUES (COALESCE(:id, gen_random_uuid()), :n) RETURNING id"),
+        {"id": tenant_id, "n": t["name"]},
+    ).scalar_one()
+    user_ids = {}
+    for email, name, role in t["users"]:
+        user_ids[role] = conn.execute(
+            text(
+                "INSERT INTO users (tenant_id, email, full_name, password_hash, role) "
+                "VALUES (:t, :e, :n, :p, :r) RETURNING id"
+            ),
+            {"t": tid, "e": email, "n": name, "p": pw_hash, "r": role},
+        ).scalar_one()
+
+    supplier_ids = {}
+    for name, lead, notes in t["suppliers"]:
+        supplier_ids[name] = conn.execute(
+            text(
+                "INSERT INTO suppliers (tenant_id, name, lead_time_days, notes) "
+                "VALUES (:t, :n, :l, :notes) RETURNING id"
+            ),
+            {"t": tid, "n": name, "l": lead, "notes": notes},
+        ).scalar_one()
+
+    product_ids = {}
+    for sku, name, cat, supplier, cost, pack, moq, bases, cover, scenario in t["products"]:
+        pid = conn.execute(
+            text(
+                "INSERT INTO products (tenant_id, sku, name, category, supplier_id, unit_cost, case_pack, moq) "
+                "VALUES (:t, :sku, :n, :c, :s, :cost, :pack, :moq) RETURNING id"
+            ),
+            {
+                "t": tid,
+                "sku": sku,
+                "n": name,
+                "c": cat,
+                "s": supplier_ids[supplier],
+                "cost": cost,
+                "pack": pack,
+                "moq": moq,
+            },
+        ).scalar_one()
+        product_ids[sku] = pid
+
+        rows, recent_total = [], 0
+        for days_ago in range(HISTORY_DAYS, 0, -1):
+            day = today - timedelta(days=days_ago)
+            for channel, base in zip(CHANNELS, bases, strict=True):
+                units = daily_units(rng, base, channel, day, days_ago, scenario)
+                if days_ago <= 28:
+                    recent_total += units
+                if units:
+                    rows.append({"t": tid, "p": pid, "c": channel, "d": day, "u": units})
+        conn.execute(
+            text("INSERT INTO sales_daily (tenant_id, product_id, channel, day, units) VALUES (:t, :p, :c, :d, :u)"),
+            rows,
+        )
+
+        on_hand = round(recent_total / 28 * cover)
+        fba = round(on_hand * 0.3)
+        conn.execute(
+            text(
+                "INSERT INTO inventory_levels (tenant_id, product_id, location, on_hand) VALUES "
+                "(:t, :p, 'warehouse', :w), (:t, :p, 'amazon_fba', :f)"
+            ),
+            {"t": tid, "p": pid, "w": on_hand - fba, "f": fba},
+        )
+
+    if t.get("history"):
+        planner = user_ids.get("planner") or user_ids["admin"]
+        admin = user_ids.get("admin") or planner
+        label = next(email for email, _, role in t["users"] if user_ids[role] == planner)
+        _seed_history(conn, tid, {"planner": planner, "admin": admin}, supplier_ids, product_ids, label)
+    return tid
+
+
+def _seed_history(conn, tid, user_ids, supplier_ids, product_ids, actor_label: str) -> None:
     """A couple of past purchase orders and audit entries, so the app does not start empty."""
 
     def po(supplier: str, status: str, lines: dict[str, int], rationale: str, days_ago: int) -> None:
@@ -213,12 +237,13 @@ def _seed_history(conn, tid, user_ids, supplier_ids, product_ids) -> None:
         conn.execute(
             text(
                 "INSERT INTO audit_log (tenant_id, actor_type, actor_id, actor_label, action, entity_type, entity_id, "
-                "details, created_at) VALUES (:t, 'user', :u, 'planner@alpineoats.test', 'purchase_order.approve', "
+                "details, created_at) VALUES (:t, 'user', :u, :label, 'purchase_order.approve', "
                 "'purchase_order', :po, CAST(:d AS jsonb), now() - make_interval(days => :ago))"
             ),
             {
                 "t": tid,
                 "u": user_ids["planner"],
+                "label": actor_label,
                 "po": po_id.id,
                 "ago": days_ago,
                 "d": f'{{"po_number": {po_id.po_number}, "from": "draft", "to": "approved"}}',
@@ -229,7 +254,17 @@ def _seed_history(conn, tid, user_ids, supplier_ids, product_ids) -> None:
     po("Alpenmilch Co-Packer", "approved", {"OAT-VAN-1L": 1200}, "Vanilla restock, booked co-packing slot.", 2)
 
 
+def _has_tenants(owner_url: str) -> bool:
+    with create_engine(normalize_db_url(owner_url)).connect() as conn:
+        return conn.execute(text("SELECT EXISTS (SELECT 1 FROM tenants)")).scalar_one()
+
+
 if __name__ == "__main__":
-    if os.environ.get("ENV") == "production":
+    url = os.environ["MIGRATION_DATABASE_URL"]
+    if "--if-empty" in sys.argv:
+        if _has_tenants(url):
+            print("Demo data already present; not seeding.")
+            sys.exit(0)
+    elif os.environ.get("ENV") == "production":
         sys.exit("Refusing to wipe data in production.")
-    seed(os.environ["MIGRATION_DATABASE_URL"], os.environ.get("SEED_PASSWORD", "shelfwise-demo"))
+    seed(url, os.environ.get("SEED_PASSWORD", "shelfwise-demo"))

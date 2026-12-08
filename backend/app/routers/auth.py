@@ -1,18 +1,23 @@
+import random
 from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from app.config import get_settings
 from app.db import set_tenant
 from app.deps import CSRF_COOKIE, SESSION_COOKIE, DbConn, User
-from app.schemas import LoginRequest, UserOut
-from app.security import LoginThrottle, hash_token, new_token, verify_password
+from app.schemas import LoginRequest, SignupRequest, UserOut
+from app.security import LoginThrottle, hash_password, hash_token, new_token, verify_password
+from app.seed import TENANTS, seed_tenant
 from app.services import audit
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 settings = get_settings()
 throttle = LoginThrottle(settings.login_max_failures, settings.login_window_seconds)
+signup_throttle = LoginThrottle(settings.signups_per_ip_per_hour, 3600)
 
 
 def _client_ip(request: Request) -> str:
@@ -34,6 +39,51 @@ def login(body: LoginRequest, request: Request, response: Response, conn: DbConn
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid email or password")
     throttle.reset(f"email:{email}")
 
+    return _start_session(conn, request, response, found.id, found.tenant_id, "auth.login")
+
+
+@router.post("/signup", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+def signup(body: SignupRequest, request: Request, response: Response, conn: DbConn) -> UserOut:
+    """Create a new workspace (tenant) with this person as its admin, filled with sample data.
+
+    Each sign-up is isolated from every other workspace by row-level security, so reviewers can
+    try every feature without touching the shared demo tenants.
+    """
+    if not settings.signup_enabled:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Sign-up is disabled")
+    ip_key = f"signup:{_client_ip(request)}"
+    if signup_throttle.is_blocked(ip_key):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many sign-ups from this network. Try again later.")
+    signup_throttle.record_failure(ip_key)  # counts every attempt
+
+    email = body.email.lower()
+    if conn.execute(text("SELECT 1 FROM auth_find_user(:email)"), {"email": email}).first():
+        raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists. Sign in instead.")
+
+    tenant_id = uuid4()
+    # From here on RLS only accepts rows for the new workspace.
+    set_tenant(conn, tenant_id)
+    template = TENANTS[0]
+    # Same catalog and sales history as the demo brand. No past purchase orders: the API's role
+    # may only insert agent drafts (a database policy), so the new workspace starts with none.
+    spec = {
+        **template,
+        "name": body.company_name.strip(),
+        "users": [(email, body.full_name.strip(), "admin")],
+        "history": False,
+    }
+    rng = random.Random()  # noqa: S311 - sample sales data, not a secret
+    try:
+        seed_tenant(conn, spec, hash_password(body.password), rng, tenant_id=tenant_id)
+    except IntegrityError:  # the same email signed up concurrently
+        raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists.") from None
+    user_id = conn.execute(text("SELECT id FROM users WHERE email = :e"), {"e": email}).scalar_one()
+    return _start_session(conn, request, response, user_id, tenant_id, "auth.signup")
+
+
+def _start_session(
+    conn: DbConn, request: Request, response: Response, user_id: UUID, tenant_id: UUID, action: str
+) -> UserOut:
     token, csrf = new_token(), new_token()
     expires = datetime.now(UTC) + timedelta(hours=settings.session_ttl_hours)
     conn.execute(
@@ -41,26 +91,26 @@ def login(body: LoginRequest, request: Request, response: Response, conn: DbConn
             "INSERT INTO sessions (token_hash, user_id, tenant_id, csrf_token, expires_at) "
             "VALUES (:h, :uid, :tid, :csrf, :exp)"
         ),
-        {"h": hash_token(token), "uid": found.id, "tid": found.tenant_id, "csrf": csrf, "exp": expires},
+        {"h": hash_token(token), "uid": user_id, "tid": tenant_id, "csrf": csrf, "exp": expires},
     )
 
-    set_tenant(conn, found.tenant_id)
+    set_tenant(conn, tenant_id)
     user = conn.execute(
         text(
             "SELECT u.id, u.email, u.full_name, u.role, u.tenant_id, t.name AS tenant_name "
             "FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = :id"
         ),
-        {"id": found.id},
+        {"id": user_id},
     ).one()
     audit.record(
         conn,
-        tenant_id=found.tenant_id,
+        tenant_id=tenant_id,
         actor_type="user",
-        actor_id=found.id,
+        actor_id=user_id,
         actor_label=user.email,
-        action="auth.login",
+        action=action,
         entity_type="user",
-        entity_id=found.id,
+        entity_id=user_id,
         details={"ip": _client_ip(request)},
     )
 

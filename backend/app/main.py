@@ -1,7 +1,9 @@
 import logging
+from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from sqlalchemy import text
 
 from app.config import get_settings
@@ -21,7 +23,7 @@ app = FastAPI(
 )
 
 # Only needed when the frontend is served from another origin (Vite dev server).
-# In Docker, nginx serves the frontend and proxies /api, so everything is same-origin.
+# In Docker (nginx) and the single-container deploy, everything is same-origin.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -37,9 +39,18 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Cache-Control"] = "no-store"
-    if not request.url.path.startswith("/api/docs"):
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    path = request.url.path
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        if not path.startswith("/api/docs"):
+            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    else:  # the single-page app (single-container deploy)
+        response.headers["Cache-Control"] = (
+            "public, max-age=31536000, immutable" if path.startswith("/assets/") else "no-cache"
+        )
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+        )
     if settings.cookie_secure:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -54,3 +65,18 @@ def health() -> dict[str, str]:
     with engine.connect() as conn:
         conn.execute(text("SELECT 1"))
     return {"status": "ok"}
+
+
+if settings.static_dir:
+    # Single-container deploy: serve the built frontend. Unknown paths get index.html so
+    # client-side routes (/products/...) work on reload; unknown /api paths stay 404.
+    static_root = Path(settings.static_dir).resolve()
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def spa(path: str) -> FileResponse:
+        if path.startswith("api/"):
+            raise HTTPException(404, "Not Found")
+        file = (static_root / path).resolve()
+        if path and file.is_file() and file.is_relative_to(static_root):
+            return FileResponse(file)
+        return FileResponse(static_root / "index.html")

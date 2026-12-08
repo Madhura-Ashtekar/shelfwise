@@ -7,3 +7,4 @@ pydantic==2.11.4
 pydantic-settings==2.9.1
 argon2-cffi==23.1.0
 anthropic>=0.75.0
+google-genai>=3.7,<4

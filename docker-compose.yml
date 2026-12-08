@@ -27,6 +27,8 @@ services:
       SEED_ON_START: ${SEED_ON_START:-true}
       SEED_PASSWORD: ${SEED_PASSWORD:-shelfwise-demo}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      AGENT_DAILY_AI_RUNS: ${AGENT_DAILY_AI_RUNS:-5}
       COOKIE_SECURE: "false" # set true behind HTTPS
       CORS_ORIGINS: '["http://localhost:8080"]'
 

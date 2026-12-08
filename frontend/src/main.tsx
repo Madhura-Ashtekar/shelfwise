@@ -10,12 +10,19 @@ import { LoginPage } from "./pages/Login";
 import { ProductPage } from "./pages/Product";
 import { PurchaseOrderPage } from "./pages/PurchaseOrder";
 import { PurchaseOrdersPage } from "./pages/PurchaseOrders";
+import { SignupPage } from "./pages/Signup";
 import "./styles.css";
 
 function App() {
   const { user, loading } = useAuth();
   if (loading) return null;
-  if (!user) return <LoginPage />;
+  if (!user)
+    return (
+      <Routes>
+        <Route path="signup" element={<SignupPage />} />
+        <Route path="*" element={<LoginPage />} />
+      </Routes>
+    );
   return (
     <Routes>
       <Route element={<Layout />}>
@@ -27,6 +34,7 @@ function App() {
         <Route path="audit-log" element={<AuditLogPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
+      <Route path="signup" element={<Navigate to="/" replace />} />
     </Routes>
   );
 }

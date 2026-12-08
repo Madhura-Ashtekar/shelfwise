@@ -5,8 +5,16 @@ interface AuthState {
   user: User | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
+  signup: (form: SignupForm) => Promise<void>;
   logout: () => Promise<void>;
   can: (role: Role) => boolean;
+}
+
+export interface SignupForm {
+  company_name: string;
+  full_name: string;
+  email: string;
+  password: string;
 }
 
 const AuthContext = createContext<AuthState | null>(null);
@@ -28,6 +36,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(await api<User>("/api/auth/login", { method: "POST", body: { email, password } }));
   }, []);
 
+  const signup = useCallback(async (form: SignupForm) => {
+    setUser(await api<User>("/api/auth/signup", { method: "POST", body: form }));
+  }, []);
+
   const logout = useCallback(async () => {
     try {
       await api("/api/auth/logout", { method: "POST" });
@@ -39,7 +51,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // UI hint only: the API enforces roles on every request.
   const can = useCallback((role: Role) => !!user && RANK[user.role] >= RANK[role], [user]);
 
-  return <AuthContext.Provider value={{ user, loading, login, logout, can }}>{children}</AuthContext.Provider>;
+  return <AuthContext.Provider value={{ user, loading, login, signup, logout, can }}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth(): AuthState {

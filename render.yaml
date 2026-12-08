@@ -1,0 +1,42 @@
+# Render Blueprint: one free web service (Docker) and one free Postgres.
+# Render dashboard -> New -> Blueprint -> pick this repository.
+databases:
+  - name: shelfwise-db
+    plan: free
+    region: frankfurt
+    databaseName: shelfwise
+    postgresMajorVersion: "16"
+    ipAllowList: [] # only reachable from Render services
+
+services:
+  - type: web
+    name: shelfwise
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      # Owner connection: bootstrap, migrations and first-boot seed. The API itself
+      # connects as the restricted app_user (start.sh derives DATABASE_URL).
+      - key: MIGRATION_DATABASE_URL
+        fromDatabase:
+          name: shelfwise-db
+          property: connectionString
+      - key: APP_DB_PASSWORD
+        generateValue: true
+      - key: ENV
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: CORS_ORIGINS
+        value: "[]"
+      - key: SEED_PASSWORD
+        value: shelfwise-demo
+      # Free AI: a Google AI Studio key (https://aistudio.google.com/apikey). Optional;
+      # without a key the agent runs rule-based.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: AGENT_DAILY_AI_RUNS
+        value: "5"

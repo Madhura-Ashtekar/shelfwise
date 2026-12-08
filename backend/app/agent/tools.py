@@ -183,6 +183,8 @@ def create_draft_purchase_order(
     validated: list[tuple[Any, int]] = []
     for sku, line in zip(skus, lines, strict=True):
         qty = line["quantity"]
+        if isinstance(qty, float) and qty.is_integer():
+            qty = int(qty)  # some providers return JSON numbers as floats (1200.0)
         p = plans.get(sku)
         if p is None:
             problems.append(f"{sku}: unknown SKU")

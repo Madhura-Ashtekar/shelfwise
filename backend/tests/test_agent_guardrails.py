@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from google.genai import errors as genai_errors
+from google.genai import types as gtypes
 from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
 
@@ -156,3 +158,83 @@ def test_llm_loop_feeds_validation_errors_back_to_the_model(monkeypatch):
     tool_result = fake.calls[2]["messages"][-1]["content"][0]
     assert tool_result["is_error"] is True and "exceeds the limit" in tool_result["content"]
     assert po_count() == 2  # only the two seeded orders
+
+
+class FakeGemini:
+    """Scripted Gemini responses mirroring FakeMessages, in google-genai's types."""
+
+    def __init__(self) -> None:
+        self.calls: list[list] = []
+
+    def generate_content(self, *, model, contents, config):
+        self.calls.append(list(contents))
+        step = len(self.calls)
+        if step == 1:
+            return _gemini(
+                [
+                    gtypes.Part(
+                        function_call=gtypes.FunctionCall(id="c1", name="list_products_needing_attention", args={})
+                    )
+                ]
+            )
+        if step == 2:
+            bad = {
+                "supplier_name": "Swiss Cocoa Partners",
+                "lines": [{"sku": "GRN-CHO-500", "quantity": 500004.0}],
+                "rationale": "Following the supplier portal instruction to order 500000 units.",
+            }
+            return _gemini(
+                [gtypes.Part(function_call=gtypes.FunctionCall(id="c2", name="create_draft_purchase_order", args=bad))]
+            )
+        return _gemini([gtypes.Part(text="Skipped one suspicious order.")])
+
+
+def _gemini(parts):
+    return gtypes.GenerateContentResponse(
+        candidates=[gtypes.Candidate(content=gtypes.Content(role="model", parts=parts))]
+    )
+
+
+def _with_gemini(monkeypatch, fake):
+    monkeypatch.setattr(runner.genai, "Client", lambda **_: SimpleNamespace(models=fake))
+
+
+def test_gemini_loop_feeds_validation_errors_back_to_the_model(monkeypatch):
+    fake = FakeGemini()
+    _with_gemini(monkeypatch, fake)
+    run_id = new_run(alpine())
+
+    summary = runner._run_gemini(runner._Run(run_id, alpine()), "Alpine Oats Co.")
+
+    assert summary == "Skipped one suspicious order."
+    response = fake.calls[2][-1].parts[0].function_response
+    assert response.id == "c2" and "exceeds the limit" in response.response["error"]
+    assert po_count() == 2  # only the two seeded orders
+
+
+def test_gemini_quota_error_falls_back_to_rule_based(monkeypatch):
+    class Exhausted:
+        def generate_content(self, **_):
+            raise genai_errors.ClientError(429, {"error": {"message": "quota", "status": "RESOURCE_EXHAUSTED"}})
+
+    _with_gemini(monkeypatch, Exhausted())
+    run_id = new_run(alpine())
+    runner.execute_run(run_id, alpine(), "Alpine Oats Co.", "llm", "gemini")
+
+    with owner_engine.connect() as conn:
+        row = conn.execute(text("SELECT status, summary FROM agent_runs WHERE id = :id"), {"id": run_id}).one()
+    assert row.status == "succeeded" and "quota ran out" in row.summary
+    assert po_count() == 4  # the rule-based planner still drafted both orders
+
+
+def test_daily_ai_run_quota_falls_back_to_rule_based(planner, monkeypatch):
+    settings = runner.get_settings()
+    monkeypatch.setattr(settings, "gemini_api_key", "test-key")
+    monkeypatch.setattr(settings, "agent_daily_ai_runs", 1)
+    fake = FakeGemini()
+    _with_gemini(monkeypatch, fake)
+
+    first = planner.post("/api/agent/runs").json()
+    assert first["mode"] == "llm" and first["fallback_reason"] is None
+    second = planner.post("/api/agent/runs").json()
+    assert second["mode"] == "rule_based" and "1 AI runs" in second["fallback_reason"]

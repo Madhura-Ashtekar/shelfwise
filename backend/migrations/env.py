@@ -3,8 +3,10 @@ import os
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+from app.config import normalize_db_url
+
 # Migrations run as the schema owner, never as the API's restricted role.
-url = os.environ["MIGRATION_DATABASE_URL"]
+url = normalize_db_url(os.environ["MIGRATION_DATABASE_URL"])
 
 
 def run_migrations_online() -> None:

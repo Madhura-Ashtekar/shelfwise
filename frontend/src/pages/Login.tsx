@@ -1,5 +1,9 @@
 import { useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 import { useAuth } from "../auth";
+
+// Public demo data only: these accounts exist to be tried.
+const DEMO_PASSWORD = "shelfwise-demo";
 
 const DEMO_USERS = [
   ["planner@alpineoats.test", "Planner · Alpine Oats"],
@@ -51,10 +55,13 @@ export function LoginPage() {
         <button className="primary" style={{ width: "100%" }} disabled={busy}>
           {busy ? "Signing in…" : "Sign in"}
         </button>
+        <p className="small" style={{ textAlign: "center", margin: "14px 0 0" }}>
+          New here? <Link to="/signup">Create a free workspace</Link>
+        </p>
         <div className="demo-users" style={{ marginTop: 18 }}>
-          <div className="muted small">Demo accounts (password in the README):</div>
+          <div className="muted small">Or try a shared demo account (click to fill in):</div>
           {DEMO_USERS.map(([address, label]) => (
-            <button type="button" key={address} onClick={() => setEmail(address)}>
+            <button type="button" key={address} onClick={() => { setEmail(address); setPassword(DEMO_PASSWORD); }}>
               <span className="mono">{address}</span>
               <div className="muted small">{label}</div>
             </button>

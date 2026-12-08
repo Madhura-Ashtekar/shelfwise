@@ -1,0 +1,11 @@
+.git
+.github
+.claude
+**/.venv
+**/node_modules
+**/dist
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+**/.env
+docs

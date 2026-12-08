@@ -33,11 +33,19 @@ def start_agent_run(conn: DbConn, user: Planner, background: BackgroundTasks) ->
         action="agent_run.started",
         entity_type="agent_run",
         entity_id=run["id"],
-        details={"mode": run["mode"]},
+        details={"mode": run["mode"], "provider": run["provider"], "fallback_reason": run["fallback_reason"]},
     )
     # Runs after the response is sent (and after this transaction commits).
-    background.add_task(runner.execute_run, run["id"], user.tenant_id, user.tenant_name, run["mode"])
-    return {"id": str(run["id"]), "mode": run["mode"], "status": "running"}
+    background.add_task(
+        runner.execute_run,
+        run["id"],
+        user.tenant_id,
+        user.tenant_name,
+        run["mode"],
+        run["provider"],
+        run["fallback_reason"],
+    )
+    return {"id": str(run["id"]), "mode": run["mode"], "status": "running", "fallback_reason": run["fallback_reason"]}
 
 
 @router.get("/runs")

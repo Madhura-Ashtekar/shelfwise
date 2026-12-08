@@ -28,7 +28,7 @@ export async function api<T>(path: string, options: { method?: string; body?: un
     credentials: "same-origin",
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
-  if (res.status === 401 && !path.endsWith("/auth/login")) onUnauthorized();
+  if (res.status === 401 && !path.startsWith("/api/auth/")) onUnauthorized();
   if (!res.ok) {
     let message = res.statusText;
     try {
