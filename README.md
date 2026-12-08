@@ -4,11 +4,11 @@ ShelfWise is a small multi-tenant SaaS app for consumer-goods brands that sell t
 
 I built it to work through the core problems of supply-chain planning software: multi-channel demand, stock-outs vs. tied-up cash, and how to let an AI agent take part in operational decisions **safely**.
 
-![Dashboard](docs/screenshots/dashboard.jpg)
+![Dashboard](docs/screenshots/dashboard.png)
 
 | Product forecast | Agent draft awaiting approval |
 |---|---|
-| ![Product](docs/screenshots/product.jpg) | ![Purchase order](docs/screenshots/purchase-order.jpg) |
+| ![Product](docs/screenshots/product.png) | ![Purchase order](docs/screenshots/purchase-order.png) |
 
 ## Try it
 
