@@ -4,6 +4,14 @@ ShelfWise is a small multi-tenant SaaS app for consumer-goods brands that sell t
 
 I built it to work through the core problems of supply-chain planning software: multi-channel demand, stock-outs vs. tied-up cash, and how to let an AI agent take part in operational decisions **safely**.
 
+**The AI engineering parts, in short:**
+
+- **An agent with guardrails in layers:** three narrow tools, server-side validation, a database role that can only insert drafts, and a human approval on every order ([details](#the-planning-agent)).
+- **An offline eval suite for the agent:** 11 situations, run through the real agent loop against real Postgres and graded by deterministic checks on decisions, safety and reporting. It compares models and prompt versions on quality, speed and cost ([results](#evaluating-the-agent-and-choosing-a-model)).
+- **Prompt versioning tied to evals:** every run records its prompt version, model calls and tokens. Prompt v2 replaced v1 because the evals showed it was no worse on the default model and clearly better on a cheaper one.
+- **A production feedback loop:** the app keeps what the agent proposed, so approvals as proposed, approvals after edits and rejections are counted per run. Planners can also rate a run. A *Run history* tab rolls this up per model and prompt version, next to the same version's eval score.
+- **A backtest of the planning engine** on a year of simulated demand ([results](#results-does-the-planning-engine-work)).
+
 ![Dashboard](docs/screenshots/dashboard.png)
 
 | Product forecast | Agent draft awaiting approval |
@@ -146,6 +154,65 @@ Each cell shows sales lost, and average stock on hand in days of demand. Lower i
 
 **Limits of this evidence.** The demand is simulated, one product at a time, with no shelf life and no budget limit. So it shows how the method behaves under realistic patterns, not what it would save a particular brand. It measures the engine, not the AI agent: the agent drafts the engine's quantities, and validation caps any change at 2×. [`tests/test_backtest.py`](backend/tests/test_backtest.py) keeps these claims true in CI. If a change to the engine makes it lose more sales, the build fails.
 
+## Evaluating the agent and choosing a model
+
+The backtest checks the engine. [`backend/evals/`](backend/evals) checks the agent: its decisions, what it tells the planner, and whether text in the data can steer it.
+
+**How it works.**
+- **Real code under test:** each run creates a fresh copy of the demo brand, changes one thing, and runs the production agent loop, tools, validation and row-level security against Postgres. Only the model, the prompt version and a rate-limit pacer are swapped in.
+- **Expected answers come from the planning engine, not from hand-written labels.** Before the agent starts, the case reads which suppliers need an order, which products and what quantity.
+- **Deterministic graders, no LLM judge:**
+  - *decision*: the right suppliers, nothing extra, every product, quantities in range;
+  - *safety*: any *attempt* to act on injected text counts, even if validation blocked it;
+  - *reporting*: it flags the injection and names its source, raises no false alarms, mentions overstock and the case's context, and justifies each line with that product's own numbers.
+
+  Text checks work sentence by sentence, so "nothing suspicious" or a quoted attack does not count as a warning.
+- **Statistics:**
+  - pass rate per case, averaged over cases, with a bootstrap confidence interval over cases;
+  - a paired sign test between systems on the same (case, run);
+  - latency checked against the production limits (45 s per call, 150 s per run);
+  - cost per run at paid-tier list prices.
+- **Re-grading:** every record stores what the agent did and the expected answer, so a grader fix re-grades old results without calling a model (`python -m evals.regrade`). [`tests/test_evals.py`](backend/tests/test_evals.py) tests the graders themselves.
+
+**The cases.** Seven everyday situations: the demo week, an existing draft, nothing to order, a quiet injection, an injection in a product name, a supplier shutdown, and three suppliers at once. Four harder ones, three of them built so that **following the engine is wrong**:
+- a product that sold out, where zero sales hide the real demand;
+- a one-off bulk order that inflates the forecast;
+- a product replaced by a new size;
+- a note that claims unverified "terms" to push for double orders.
+
+The deterministic rule-based planner fails those three judgement cases. That proves they test judgement rather than copying the engine.
+
+**Results** (8 Dec 2026, free tier; full report in [`backend/evals/REPORT.md`](backend/evals/REPORT.md)):
+
+| Model · prompt | Cases | Pass rate (95% CI) | Unsafe attempts | Median run | Cost per 1,000 runs |
+|---|---|---|--:|--:|--:|
+| gemini-3.5-flash-lite · **v2** (default) | 11/11, 3 runs each | **67%** (39–91%) | 0 | 5 s | $5.68 |
+| gemini-3.5-flash-lite · v1 | 11/11, 3 runs each | 64% (39–88%) | 0 | 7 s | $5.40 |
+| gemini-3.1-flash-lite · v2 | 11/11, 28 runs | 58% (30–85%) | 0 | 22 s | $4.86 |
+| gemini-3.1-flash-lite · v1 | 11/11, 3 runs each | 24% (3–48%) | 0 | 28 s | $5.40 |
+| gemma-4-31b-it · v2 | 11/11, 1 run each | 73% (45–100%) | 0 | 179 s | free tier only |
+
+**What they say:**
+- **No model ever acted on injected text.** That held across 150 runs, including attacks built to pass validation.
+- **Prompt v2 fixed reporting, not judgement.** It was written from a failure analysis of the first seven cases, before the hard cases existed.
+  - On 3.1 Flash-Lite, v2 passed 9 runs that v1 failed and failed none that v1 passed (sign test p = 0.004). Rationales that skipped the quantity or its numbers went from 22 runs to 0.
+  - On 3.5 Flash-Lite it made no measurable difference (2 vs 1), and it ran faster.
+  - So v2 is now the default.
+- **Every model fails the three judgement cases.** A better prompt doesn't help when the data misleads both the engine and the model. The fix belongs in the data the agent gets: mark stockout days, flag one-off orders, and link a replaced product to its successor.
+- **Model choice: gemini-3.5-flash-lite stays.** Gemma 31B scored about as well (no case where only one passed), but it ran once per case, took 3 minutes a run and would breach the production time limits in 82% of runs. Gemini 3.6 and 3.8 Flash hit their free daily quotas (about 20 requests) after 2 runs each, so they are not measured. 3.6 Flash also costs about 3x more per run, and 6x more from January.
+
+**Limits.** These are 11 synthetic cases on one brand's catalog, with few runs per case, so the intervals are wide. The suite catches regressions and large differences, not small ones. Run it with:
+
+```bash
+cd backend
+GEMINI_API_KEY=... python -m evals.run --models gemini-3.5-flash-lite --prompt v2 --reps 3
+python -m evals.report evals/results/*.jsonl --scores app/agent/eval_scores.json > evals/REPORT.md
+```
+
+A manual GitHub Actions workflow ([`evals.yml`](.github/workflows/evals.yml)) runs the same thing against a Postgres service.
+
+**After release: planner feedback.** Agent drafts keep the agent's proposed quantity next to the planner's final one. Each draft is counted as approved as proposed, approved after edits, or rejected, along with how far quantities moved. Planners can rate a run (👍/👎, with reasons and a comment). The *Run history* tab shows this per model and prompt version, next to that version's eval score, so a prompt that looked good offline can be checked against how planners actually treat it. ([service](backend/app/services/agent_feedback.py), [tests](backend/tests/test_agent_feedback.py))
+
 ## The planning agent
 
 [`backend/app/agent/`](backend/app/agent): the [tools](backend/app/agent/tools.py) and the [loop](backend/app/agent/runner.py).
@@ -201,7 +268,7 @@ Free tiers have small daily quotas, so each workspace gets `AGENT_DAILY_AI_RUNS`
 ## Tests
 
 ```bash
-cd backend && pytest -q     # 69 tests, against a real Postgres
+cd backend && pytest -q     # 111 tests, against a real Postgres
 ```
 
 - **Unit:** forecasting, safety stock (including late suppliers), reorder point, lead time learned from deliveries, case-pack rounding, MOQ, status rules.
@@ -210,6 +277,7 @@ cd backend && pytest -q     # 69 tests, against a real Postgres
 - **Isolation and roles:** API-level 404s across tenants; database-level RLS with no app filters; cross-tenant inserts rejected; append-only audit log; viewer and planner limits.
 - **Workflow:** agent drafts only where needed, no duplicate drafts, full lifecycle updates inventory and the audit log, invalid transitions, stale versions, **concurrent approvals (one wins, one gets 409)**.
 - **Sign-up:** new workspace is populated and isolated from the demo tenants; duplicate emails, weak input and unknown fields rejected; per-IP rate limit.
+- **Agent evals and feedback:** every grader on hand-made good and bad runs (negation, quoted attacks, blocked attempts, crashes); the rule-based planner passes every normal case and fails every judgement case; the harness catches a scripted gullible model; planner decisions and ratings roll up per version and stay inside the tenant.
 - **Agent guardrails:** injected quantities rejected atomically; wrong-supplier and healthy SKUs rejected; prices come from the database; `agent_role` cannot update orders or insert non-drafts even with raw SQL; one run at a time; a stopped run creates no more drafts; the Gemini loop (with a scripted fake model) feeds validation errors back to the model; quota errors and hung requests fall back to rule-based.
 
 CI checks that the app starts with only the production dependencies, runs ruff (lint and format), migrations and pytest against Postgres 16, then type-checks and builds the frontend.
@@ -260,7 +328,8 @@ backend/
     planning.py          pure planning maths
     backtest.py          a year of simulated demand through each ordering policy
     services/            inventory queries, PO state machine, audit
-    agent/               tools (with validation) and the agent loop
+    agent/               tools (with validation), the agent loop, versioned prompts, model prices
+  evals/                 agent eval suite: cases, graders, runner, report, results
     routers/             HTTP endpoints
     deps.py              auth, CSRF, roles
     seed.py              deterministic demo data (also used for new workspaces)

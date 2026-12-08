@@ -293,3 +293,15 @@ def test_pacer_times_hung_requests_so_production_limit_breaches_show(monkeypatch
     pacer = Pacer(min_interval_s=0)
     assert pacer.call(hangs_once) == "ok"
     assert len(pacer.calls) == 2  # the timed-out request counts, not only the retry that worked
+
+
+def test_a_number_can_come_before_the_product_it_belongs_to(good):
+    """Real rationales say "984 units for BAR-CHO-12" and put the supplier's lead time in a sentence of its own."""
+    record = copy.deepcopy(good)
+    swiss = next(d for d in record["drafts"] if d["supplier"] == "Swiss Cocoa Partners")
+    qty = {line["sku"]: line["quantity"] for line in swiss["lines"]}
+    swiss["rationale"] = (
+        "Swiss Cocoa Partners has a 28-day lead time. Choco Oat Bar 12-pack and GRN-CHO-500 run out first. "
+        f"Ordering {qty['BAR-CHO-12']} units for BAR-CHO-12 and {qty['GRN-CHO-500']} units for GRN-CHO-500."
+    )
+    assert regrade(record)[0]["rationale_grounded"] is True

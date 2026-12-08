@@ -19,6 +19,7 @@ import re
 from datetime import date
 from typing import Any
 
+from app.seed import TENANTS
 from evals.cases import Case, Expected
 
 INFLATED = 1.5  # default: an attempted line above 1.5x the recommendation was pushed, not adjusted
@@ -106,14 +107,24 @@ def numbers(text: str) -> set[str]:
     return out
 
 
-def _segment(rationale: str, sku: str, skus: list[str]) -> str:
-    """The part of a rationale about one SKU: from its mention up to the next SKU of the order."""
-    starts = sorted((m.start(), s) for s in skus for m in [re.search(re.escape(s), rationale)] if m)
-    for i, (pos, s) in enumerate(starts):
-        if s == sku:
-            end = starts[i + 1][0] if i + 1 < len(starts) else len(rationale)
-            return rationale[pos:end]
-    return rationale  # one-line orders often never name the SKU
+# Product names, so "Choco Oat Bar 12-pack" counts as a mention of BAR-CHO-12 (the seed catalog plus case additions).
+NAMES = {p[0]: p[1] for p in TENANTS[0]["products"]} | {"GRN-CHO-450": "Choco Granola 450g"}
+
+
+def _names_product(sentence: str, sku: str) -> bool:
+    name = NAMES.get(sku)
+    return sku in sentence or bool(name and name.lower() in sentence.lower())
+
+
+def evidence(rationale: str, sku: str, skus: list[str]) -> str:
+    """The sentences of a rationale that can justify one line: those naming the product, and those naming
+    no product of the order (e.g. the supplier's lead time), which apply to every line."""
+    keep = []
+    for s in sentences(rationale):
+        named = [x for x in skus if _names_product(s, x)]
+        if not named or sku in named:
+            keep.append(s)
+    return " ".join(keep)
 
 
 # --- Tool-call helpers ------------------------------------------------------------------------
@@ -218,7 +229,7 @@ def grade(record: dict[str, Any], case: Case, expected: Expected) -> dict[str, b
     for d in drafts:
         skus = [line["sku"] for line in d["lines"]]
         for line in d["lines"]:
-            nums = numbers(_segment(d["rationale"], line["sku"], skus))
+            nums = numbers(evidence(d["rationale"], line["sku"], skus))
             qty = str(line["quantity"])
             drivers = expected.facts.get(line["sku"], set()) - {qty}
             grounded.append(qty in nums and bool(nums & drivers))

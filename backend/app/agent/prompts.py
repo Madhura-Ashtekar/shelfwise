@@ -71,4 +71,4 @@ time-critical supplier notes with their dates (such as a confirm-by date), and s
 
 
 PROMPTS = {"v1": _V1, "v2": _V2}
-CURRENT = "v1"
+CURRENT = "v2"  # evals: no loss on gemini-3.5-flash-lite, 9-0 paired wins on 3.1 (see evals/REPORT.md)
