@@ -91,3 +91,48 @@ def test_concurrent_approvals_only_one_wins(planner):
     for t in threads:
         t.join()
     assert sorted(codes) == [200, 409]
+
+
+def test_planning_learns_a_suppliers_real_lead_time_from_received_orders():
+    from uuid import UUID
+
+    from sqlalchemy import text
+
+    from app.db import tenant_transaction
+    from app.services.inventory import load_plans
+    from tests.conftest import owner_engine, tenant_id
+
+    tid = UUID(tenant_id("Alpine Oats Co."))
+
+    def oat_drink():
+        with tenant_transaction(tid) as conn:
+            return next(p for p in load_plans(conn) if p.product["sku"] == "OAT-BAR-1L")
+
+    before = oat_drink()
+    quoted = before.product["lead_time_days"]
+    assert before.planned_lead_time_days == quoted
+
+    with owner_engine.begin() as conn:  # three deliveries that each took 10-14 days longer than quoted
+        for i, late in enumerate((10, 12, 14)):
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO purchase_orders (tenant_id, po_number, supplier_id, status, source,
+                                                 sent_at, received_at)
+                    VALUES (:t, :n, :s, 'received', 'user',
+                            now() - make_interval(days => :ago + :lead), now() - make_interval(days => :ago))
+                    """
+                ),
+                {
+                    "t": tid,
+                    "n": 9000 + i,
+                    "s": before.product["supplier_id"],
+                    "ago": 30 * (i + 1),
+                    "lead": quoted + late,
+                },
+            )
+
+    after = oat_drink()
+    assert after.planned_lead_time_days == quoted + 12
+    assert after.lead_time_std_days > 1
+    assert after.result.reorder_point > before.result.reorder_point

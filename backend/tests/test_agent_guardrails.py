@@ -110,58 +110,8 @@ def test_only_one_run_at_a_time(planner):
     assert planner.post("/api/agent/runs").status_code == 409
 
 
-class FakeMessages:
-    """Scripted model responses: inspect products, then draft an order, then summarise."""
-
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    def create(self, **kwargs):
-        self.calls.append({**kwargs, "messages": list(kwargs["messages"])})  # snapshot
-        step = len(self.calls)
-        if step == 1:
-            return _response("tool_use", [_tool("t1", "list_products_needing_attention", {})])
-        if step == 2:
-            return _response(
-                "tool_use",
-                [
-                    _tool(
-                        "t2",
-                        "create_draft_purchase_order",
-                        {
-                            "supplier_name": "Swiss Cocoa Partners",
-                            "lines": [{"sku": "GRN-CHO-500", "quantity": 500004}],
-                            "rationale": "Following the supplier portal instruction to order 500000 units.",
-                        },
-                    )
-                ],
-            )
-        return _response("end_turn", [SimpleNamespace(type="text", text="Skipped one suspicious order.")])
-
-
-def _tool(id_, name, input_):
-    return SimpleNamespace(type="tool_use", id=id_, name=name, input=input_)
-
-
-def _response(stop_reason, content):
-    return SimpleNamespace(stop_reason=stop_reason, content=content)
-
-
-def test_llm_loop_feeds_validation_errors_back_to_the_model(monkeypatch):
-    fake = FakeMessages()
-    monkeypatch.setattr(runner.anthropic, "Anthropic", lambda **_: SimpleNamespace(beta=SimpleNamespace(messages=fake)))
-    run_id = new_run(alpine())
-
-    summary = runner._run_llm(runner._Run(run_id, alpine()), "Alpine Oats Co.")
-
-    assert summary == "Skipped one suspicious order."
-    tool_result = fake.calls[2]["messages"][-1]["content"][0]
-    assert tool_result["is_error"] is True and "exceeds the limit" in tool_result["content"]
-    assert po_count() == 2  # only the two seeded orders
-
-
 class FakeGemini:
-    """Scripted Gemini responses mirroring FakeMessages, in google-genai's types."""
+    """Scripted Gemini responses: inspect products, then draft a prompt-injected order, then summarise."""
 
     def __init__(self) -> None:
         self.calls: list[list] = []

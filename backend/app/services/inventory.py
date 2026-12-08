@@ -12,10 +12,11 @@ from uuid import UUID
 
 from sqlalchemy import Connection, text
 
-from app.planning import PlanningInput, PlanningResult, plan
+from app.planning import PlanningInput, PlanningResult, effective_lead_time, plan
 
 HISTORY_DAYS = 120
 OPEN_PO_STATUSES = ("approved", "sent")  # stock that is on its way
+RECENT_DELIVERIES = 10  # per supplier, for learning its real lead time
 
 
 @dataclass
@@ -24,6 +25,8 @@ class ProductPlan:
     on_hand_by_location: dict[str, int]
     on_order: int
     result: PlanningResult
+    planned_lead_time_days: int
+    lead_time_std_days: float
 
     def summary(self) -> dict[str, Any]:
         p, r = self.product, self.result
@@ -35,6 +38,8 @@ class ProductPlan:
             "supplier_id": str(p["supplier_id"]),
             "supplier_name": p["supplier_name"],
             "lead_time_days": p["lead_time_days"],
+            "planned_lead_time_days": self.planned_lead_time_days,
+            "lead_time_std_days": round(self.lead_time_std_days, 1),
             "unit_cost": float(p["unit_cost"]),
             "case_pack": p["case_pack"],
             "moq": p["moq"],
@@ -110,21 +115,38 @@ def load_plans(conn: Connection, product_id: UUID | None = None) -> list[Product
     ):
         on_order[row.product_id] = int(row.qty)
 
+    # How long the supplier really took: sent -> received, for its most recent deliveries.
+    delivered: dict[UUID, list[float]] = defaultdict(list)
+    for row in conn.execute(
+        text(
+            """
+            SELECT supplier_id, received_at::date - sent_at::date AS days
+            FROM purchase_orders
+            WHERE status = 'received' AND sent_at IS NOT NULL AND received_at IS NOT NULL
+            ORDER BY received_at DESC
+            """
+        )
+    ):
+        if len(delivered[row.supplier_id]) < RECENT_DELIVERIES:
+            delivered[row.supplier_id].append(float(row.days))
+
     plans = []
     for p in products:
         locations = on_hand.get(p["id"], {})
+        lead, lead_std = effective_lead_time(p["lead_time_days"], delivered[p["supplier_id"]])
         result = plan(
             PlanningInput(
                 history=sales[p["id"]],
                 as_of=as_of,
                 on_hand=sum(locations.values()),
                 on_order=on_order[p["id"]],
-                lead_time_days=p["lead_time_days"],
+                lead_time_days=lead,
                 case_pack=p["case_pack"],
                 moq=p["moq"],
+                lead_time_std_days=lead_std,
             )
         )
-        plans.append(ProductPlan(dict(p), locations, on_order[p["id"]], result))
+        plans.append(ProductPlan(dict(p), locations, on_order[p["id"]], result, lead, lead_std))
     return plans
 
 

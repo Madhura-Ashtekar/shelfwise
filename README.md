@@ -20,7 +20,7 @@ I built it to work through the core problems of supply-chain planning software: 
 ## Quick start (local)
 
 ```bash
-cp .env.example .env        # optional: add GEMINI_API_KEY (free) or ANTHROPIC_API_KEY for the LLM agent
+cp .env.example .env        # optional: add GEMINI_API_KEY (free tier) for the LLM agent
 docker compose up --build
 ```
 
@@ -33,7 +33,7 @@ Open http://localhost:8080 and sign in or create a workspace. The seed creates t
 | `viewer@alpineoats.test` | viewer | read-only access |
 | `admin@nordicskin.test` | admin, **other tenant** | tenant isolation |
 
-The agent runs on **Claude** when `ANTHROPIC_API_KEY` is set, otherwise on **Gemini** when `GEMINI_API_KEY` is set (Google AI Studio's free tier is enough for the demo). Without a key it runs in **rule-based mode** (same tools, same validation, deterministic output), so the demo works offline.
+The agent runs on **Gemini** when `GEMINI_API_KEY` is set (Google AI Studio's free tier is enough for the demo). Without a key it runs in **rule-based mode** (same tools, same validation, deterministic output), so the demo works offline.
 
 ## What it does
 
@@ -54,8 +54,7 @@ flowchart LR
     A -->|app_user role<br/>RLS by tenant| P[(PostgreSQL 16)]
     A -->|background task| G[Planning agent loop]
     G -->|tool calls as agent_role<br/>read + insert drafts only| P
-    G -->|Messages API| C[Claude]
-    G -.->|or, free tier| GM[Gemini]
+    G -->|Gemini API, free tier| GM[Gemini]
 ```
 
 Locally, nginx serves the frontend and proxies `/api` (three containers). The hosted demo is a single container: FastAPI serves the built frontend too, so there is still one origin and no CORS.
@@ -65,7 +64,7 @@ Locally, nginx serves the frontend and proxies `/api` (three containers). The ho
 | Frontend | React 18, TypeScript, Vite, Recharts | Typed API client; one small chart library |
 | API | FastAPI, Pydantic v2, SQLAlchemy Core (plain SQL) | Validation at the edge; SQL stays visible and reviewable |
 | Database | PostgreSQL 16, Alembic migrations | Row-level security, partial unique indexes, transactions |
-| Agent | Anthropic Messages API or Gemini API, hand-written tool loops | Each tool call needs its own tenant-scoped DB transaction and trace entry |
+| Agent | Gemini API, hand-written tool loop | Each tool call needs its own tenant-scoped DB transaction and trace entry |
 | Ops | Docker Compose, GitHub Actions (lint, tests against real Postgres, type-check, build), Render Blueprint | One command to run, one pipeline to trust, one click to host |
 
 ### Request lifecycle
@@ -112,12 +111,40 @@ All in [`backend/app/planning.py`](backend/app/planning.py). These are pure func
 | Quantity | Formula |
 |---|---|
 | Daily forecast | 28-day mean × damped trend (half of last-14 vs. prior-14 days, clamped to ±50%) × day-of-week profile (last 8 weeks) |
-| Safety stock | `1.645 × σ_daily × √lead_time` (95% cycle service level) |
-| Reorder point | forecast demand over the lead time + safety stock |
+| Lead time `L` | the supplier's quoted lead time; after 3 deliveries, the average of its last 10 (sent → received) if that is longer |
+| Safety stock | `1.645 × √((L + R) × σ_daily² + d² × σ_L²)`: 95% cycle service level, covering demand swings over the lead time plus the 7-day review period `R`, and late deliveries (`σ_L`, the spread of actual lead times) |
+| Reorder point | forecast demand over `L + R` + safety stock. Orders are reviewed weekly, so stock has to last until an order placed at the *next* review arrives |
 | Status | `critical` if stock on hand + on order < lead-time demand; `reorder` if below the reorder point; `overstock` if more than 150 days of cover |
-| Recommended quantity | order-up-to (lead time + 14-day review period + safety stock) − inventory position, rounded up to the case pack, at least the MOQ |
+| Recommended quantity | order-up-to (demand over `L + R` + 21 days, plus safety stock) − inventory position, rounded up to the case pack, at least the MOQ |
 
 **The LLM never does this arithmetic.** The engine computes the numbers; the agent decides how to group lines, whether to deviate, and how to explain it. That keeps the maths testable and the agent's job to what language models are good at.
+
+## Results: does the planning engine work?
+
+The tests below show the app is correct and safe. They don't show it helps a brand. The backtest in [`backend/app/backtest.py`](backend/app/backtest.py) checks that: it replays a year of simulated daily demand for a product through different ordering policies and counts what happens.
+
+- Orders are reviewed **weekly** and arrive after the supplier's real lead time (28 days quoted, ±2 days, or 1–3 weeks late in one scenario).
+- Demand that finds an empty shelf is **lost**. Policies only see past *sales*, which drop to zero during a stockout, just as a real planner would.
+- Every policy faces exactly the same demand and deliveries. Each figure averages 20 simulated years. `python -m app.backtest` prints the full table.
+
+Each cell shows sales lost, and average stock on hand in days of demand. Lower is better for both.
+
+| Scenario | Engine before the backtest | **ShelfWise engine** | Weekly days-of-cover rule | Static min/max |
+|---|--:|--:|--:|--:|
+| Steady demand | 11.5% · 10 d | **0.2% · 20 d** | 0.0% · 26 d | 0.0% · 41 d |
+| Demand jumps 60% mid-year | 16.3% · 9 d | **2.4% · 18 d** | 1.4% · 23 d | 5.9% · 25 d |
+| Yearly season, holiday peak | 20.2% · 12 d | **6.2% · 21 d** | 5.8% · 25 d | 1.6% · 46 d |
+| Demand fades to 40% | 7.9% · 12 d | **0.2% · 23 d** | 0.0% · 31 d | 0.0% · 71 d |
+| 1 in 3 deliveries 1–3 weeks late | 25.1% · 10 d | **3.8% · 24 d** | 3.8% · 23 d | 2.6% · 36 d |
+
+**What it found.** The first version of the engine lost 8–25% of sales. Its reorder point assumed someone checks stock every day; with weekly reviews, orders went out up to a week late and arrived after the shelf was empty. It also trusted the supplier's quoted lead time. Two changes fixed most of it:
+
+1. a periodic-review reorder point (demand over the lead time **plus the review period**);
+2. learning each supplier's real lead time from the sent and received dates of past orders. With the unreliable supplier, learning alone cut lost sales from 8.5% to 3.8%.
+
+**Against simple rules.** Compared with a weekly days-of-cover rule (reorder below lead time + 2 weeks of average sales), the engine holds **20–25% less stock**. With steady or fading demand it loses about the same sales. It reacts more slowly to a sudden jump (2.4% vs 1.4% lost). Neither handles a yearly season well. That needs a year of history and a seasonal forecast, which the engine does not have yet. The static min/max rarely runs out only because it holds 25–70 days of stock.
+
+**Limits of this evidence.** The demand is simulated, one product at a time, with no shelf life and no budget limit. So it shows how the method behaves under realistic patterns, not what it would save a particular brand. It measures the engine, not the AI agent: the agent drafts the engine's quantities, and validation caps any change at 2×. [`tests/test_backtest.py`](backend/tests/test_backtest.py) keeps these claims true in CI. If a change to the engine makes it lose more sales, the build fails.
 
 ## The planning agent
 
@@ -140,17 +167,16 @@ The agent gets three tools and nothing else: no SQL, no web, no shell.
 5. **A human approves every order**, with optimistic locking and an audit entry for each decision.
 6. **Prompt injection:** the seeded supplier note tries to make the agent order 500,000 units. The system prompt marks tool data as untrusted, but the real defence is layers 2–5: the request fails validation however persuasive the text is. ([test](backend/tests/test_agent_guardrails.py))
 
-**Runtime:** the API starts the run as a FastAPI background task and returns `202`; the UI polls the run and renders its trace. Both loops are capped at 12 turns, and a run that never finishes is expired after 15 minutes so it cannot block the next one.
+**Runtime:** the API starts the run as a FastAPI background task and returns `202`; the UI polls the run and renders its trace. The loop is capped at 12 turns, each Gemini request times out after 45 seconds, and the AI part of a run gets 2.5 minutes before the rule-based planner finishes it. A planner can **stop** a run (it creates no more drafts after that), and a run whose server process died is marked failed after 5 minutes so it cannot block the next one.
 
 **Providers and free-tier limits:**
 
 | Provider | When | Notes |
 |---|---|---|
-| Claude (`claude-opus-5-5`) | `ANTHROPIC_API_KEY` set | Medium effort, server-side refusal fallbacks |
-| Gemini (`GEMINI_MODEL`, default `gemini-3.5-flash-lite`) | `GEMINI_API_KEY` set, no Anthropic key | Free tier via Google AI Studio; the same three tools and JSON schemas |
+| Gemini (`GEMINI_MODEL`, default `gemini-3.5-flash-lite`) | `GEMINI_API_KEY` set | Free tier via Google AI Studio; the same three tools and JSON schemas |
 | Rule-based | no key, or a quota is used up | Deterministic; drafts the engine's recommendation |
 
-Free tiers have small daily quotas, so each workspace gets `AGENT_DAILY_AI_RUNS` AI runs a day (default 5). After that, runs fall back to the rule-based planner and say so in the summary. If the provider returns `429` mid-run, the run keeps the drafts the model already made and finishes rule-based instead of failing. Both paths are tested.
+Free tiers have small daily quotas, so each workspace gets `AGENT_DAILY_AI_RUNS` AI runs a day (default 5). After that, runs fall back to the rule-based planner and say so in the summary. If Gemini returns `429`, `402` or `503`, or stops responding, mid-run, the run keeps the drafts the model already made and finishes rule-based instead of failing. Both paths are tested.
 
 ## Security
 
@@ -175,17 +201,18 @@ Free tiers have small daily quotas, so each workspace gets `AGENT_DAILY_AI_RUNS`
 ## Tests
 
 ```bash
-cd backend && pytest -q     # 52 tests, against a real Postgres
+cd backend && pytest -q     # 69 tests, against a real Postgres
 ```
 
-- **Unit:** forecasting, safety stock, reorder point, case-pack rounding, MOQ, status rules.
+- **Unit:** forecasting, safety stock (including late suppliers), reorder point, lead time learned from deliveries, case-pack rounding, MOQ, status rules.
+- **Backtest:** the engine loses far fewer sales than before the backtest in every scenario, keeps steady and fading products in stock (under 1% lost), holds less stock than a weekly days-of-cover rule, and learning supplier delays cuts lost sales.
 - **Auth:** cookie flags, identical failure responses, throttling, CSRF, server-side logout, unknown fields rejected.
 - **Isolation and roles:** API-level 404s across tenants; database-level RLS with no app filters; cross-tenant inserts rejected; append-only audit log; viewer and planner limits.
 - **Workflow:** agent drafts only where needed, no duplicate drafts, full lifecycle updates inventory and the audit log, invalid transitions, stale versions, **concurrent approvals (one wins, one gets 409)**.
 - **Sign-up:** new workspace is populated and isolated from the demo tenants; duplicate emails, weak input and unknown fields rejected; per-IP rate limit.
-- **Agent guardrails:** injected quantities rejected atomically; wrong-supplier and healthy SKUs rejected; prices come from the database; `agent_role` cannot update orders or insert non-drafts even with raw SQL; one run at a time; both LLM loops (Claude and Gemini, with scripted fake models) feed validation errors back to the model; quota exhaustion falls back to rule-based.
+- **Agent guardrails:** injected quantities rejected atomically; wrong-supplier and healthy SKUs rejected; prices come from the database; `agent_role` cannot update orders or insert non-drafts even with raw SQL; one run at a time; a stopped run creates no more drafts; the Gemini loop (with a scripted fake model) feeds validation errors back to the model; quota errors and hung requests fall back to rule-based.
 
-CI runs ruff (lint and format), migrations and pytest against Postgres 16, then type-checks and builds the frontend.
+CI checks that the app starts with only the production dependencies, runs ruff (lint and format), migrations and pytest against Postgres 16, then type-checks and builds the frontend.
 
 ## Local development without Docker
 
@@ -216,7 +243,8 @@ Free-plan limits: the service sleeps after 15 idle minutes, and Render's free Po
 
 ## Trade-offs and what I'd do next
 
-- **Forecasting is intentionally simple.** Next steps would be per-channel models, promotion and event calendars, and backtesting (MAPE/bias per SKU) to pick a model per product.
+- **Forecasting is intentionally simple.** The backtest shows where it falls short: no yearly seasonality (about 6% of sales lost on a seasonal product), and sales during a stockout count as zero demand. Next steps would be a seasonal forecast once a year of history exists, recording daily stock so stockout days can be excluded, promotion calendars, and per-channel models.
+- **Food and drink specifics are missing:** shelf life and expiry (over-ordering means waste, not just cash), ingredients and packaging behind each product, and cash or budget limits on orders.
 - **Single-echelon.** No transfers between the warehouse and Amazon FBA yet; FBA replenishment is a natural next feature.
 - **Shared demo accounts are editable by anyone** with the public password; self-service workspaces are the way to get a clean sandbox. A nightly reset job would keep the shared tenants tidy.
 - **In-process background tasks and login throttle.** Fine for one instance. With replicas, I'd move to a job queue (Postgres `SKIP LOCKED` or Redis) and a shared rate limiter.
@@ -230,6 +258,7 @@ Free-plan limits: the service sleeps after 15 idle minutes, and Render's free Po
 backend/
   app/
     planning.py          pure planning maths
+    backtest.py          a year of simulated demand through each ordering policy
     services/            inventory queries, PO state machine, audit
     agent/               tools (with validation) and the agent loop
     routers/             HTTP endpoints

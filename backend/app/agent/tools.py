@@ -105,6 +105,7 @@ def list_products_needing_attention(conn: Connection) -> dict[str, Any]:
         "name",
         "supplier_name",
         "lead_time_days",
+        "planned_lead_time_days",  # longer than quoted when the supplier's deliveries run late
         "on_hand",
         "on_order",
         "avg_daily_demand",

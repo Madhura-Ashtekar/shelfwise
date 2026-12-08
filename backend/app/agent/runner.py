@@ -2,13 +2,13 @@
 
 Two modes share the same tools and the same validation:
 - llm:        a model decides which products to inspect, groups lines per supplier and writes
-              the rationale. Claude when ANTHROPIC_API_KEY is set, otherwise Gemini when
-              GEMINI_API_KEY is set (Google AI Studio has a free tier, used by the hosted demo).
+              the rationale. Runs on Gemini when GEMINI_API_KEY is set (Google AI Studio has a
+              free tier, used by the hosted demo).
 - rule_based: a deterministic planner that drafts the engine's recommended quantities.
               Used without an API key, so the demo and the tests work offline. It is also the
               fallback when a workspace has used its daily AI runs or the provider's quota runs out.
 
-The loops are written by hand (not SDK helpers) because every tool call must run in its own
+The loop is written by hand (not SDK helpers) because every tool call must run in its own
 tenant-scoped, agent-role transaction and be written to the run's trace as it happens.
 """
 
@@ -20,7 +20,6 @@ from datetime import date
 from typing import Any
 from uuid import UUID
 
-import anthropic
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
@@ -224,7 +223,7 @@ def execute_run(
     try:
         if mode == "llm":
             try:
-                summary = _run_gemini(run, tenant_name) if provider == "gemini" else _run_llm(run, tenant_name)
+                summary = _run_gemini(run, tenant_name)
             except AIQuotaExceeded as e:
                 # Drafts the model already created stay; the rule-based pass skips their suppliers.
                 note = f"AI provider unavailable ({e}). Finishing with the rule-based planner."
@@ -255,9 +254,9 @@ def _run_rule_based(run: _Run, reason: str | None = None) -> str:
             continue
         reasons = [
             f"{i['sku']}: {i['days_of_cover'] if i['days_of_cover'] is not None else '180+'} days of cover "
-            f"vs {i['lead_time_days']}-day lead time, {i['avg_daily_demand']}/day "
-            f"({i['trend_pct']:+}% trend). Ordering {i['recommended_qty']} to cover lead time, a 14-day "
-            f"review period and {i['safety_stock']} units of safety stock."
+            f"vs {i['planned_lead_time_days']}-day lead time, {i['avg_daily_demand']}/day "
+            f"({i['trend_pct']:+}% trend). Ordering {i['recommended_qty']} to cover the lead time, the week "
+            f"until the next review, three weeks beyond it and {i['safety_stock']} units of safety stock."
             for i in items
         ]
         args = {
@@ -275,60 +274,6 @@ def _run_rule_based(run: _Run, reason: str | None = None) -> str:
         parts.append("Overstock to review: " + ", ".join(o["sku"] for o in data["overstock"]) + ".")
     parts.append(f"(Rule-based mode{': ' + reason.rstrip('.') if reason else ''}.)")
     return " ".join(parts)
-
-
-def _run_llm(run: _Run, tenant_name: str) -> str:
-    settings = get_settings()
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key, timeout=120.0, max_retries=2)
-    system = SYSTEM_PROMPT.format(tenant=tenant_name)
-    messages: list[dict[str, Any]] = [
-        {"role": "user", "content": f"Run today's replenishment review (as of {date.today().isoformat()})."}
-    ]
-
-    for _ in range(settings.agent_max_turns):
-        run.check_stopped()
-        try:
-            response = _claude_turn(client, settings.agent_model, system, messages)
-        except anthropic.RateLimitError as e:
-            raise AIQuotaExceeded("Anthropic rate limit") from e
-        texts = [b.text for b in response.content if b.type == "text" and b.text.strip()]
-        if texts:
-            run.add({"type": "assistant", "text": "\n".join(texts)})
-
-        if response.stop_reason == "refusal":
-            raise RuntimeError("The model declined this request.")
-        if response.stop_reason == "max_tokens":
-            raise RuntimeError("The model response was cut off (max_tokens).")
-        # Keep the full content (thinking blocks included) so the next turn has context.
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason in ("end_turn", "stop_sequence"):
-            return "\n".join(texts) or "Run finished."
-        if response.stop_reason == "pause_turn":
-            continue
-
-        results = []
-        for block in response.content:
-            if block.type != "tool_use":
-                continue
-            output, is_error = run.call_tool(block.name, dict(block.input))
-            results.append({"type": "tool_result", "tool_use_id": block.id, "content": output, "is_error": is_error})
-        messages.append({"role": "user", "content": results})
-
-    raise RuntimeError(f"Stopped after {settings.agent_max_turns} turns without finishing.")
-
-
-def _claude_turn(client: anthropic.Anthropic, model: str, system: str, messages: list[dict[str, Any]]) -> Any:
-    return client.beta.messages.create(
-        model=model,
-        max_tokens=16000,
-        system=system,
-        tools=tools.TOOL_DEFINITIONS,
-        messages=messages,
-        output_config={"effort": "medium"},
-        # If the model declines, the API retries on a fallback model in the same call.
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
-    )
 
 
 def _gemini_turn(
@@ -358,7 +303,7 @@ def _gemini_turn(
 
 
 def _gemini_tools() -> list[genai_types.Tool]:
-    """The same three tools and JSON schemas the Claude agent gets."""
+    """The agent's three tools as Gemini function declarations, from the shared JSON schemas."""
     return [
         genai_types.Tool(
             function_declarations=[
@@ -372,7 +317,7 @@ def _gemini_tools() -> list[genai_types.Tool]:
 
 
 def _run_gemini(run: _Run, tenant_name: str) -> str:
-    """Same loop as _run_llm, on Google's Gemini API (free tier available)."""
+    """The agent loop on Google's Gemini API (free tier available)."""
     settings = get_settings()
     client = genai.Client(
         api_key=settings.gemini_api_key, http_options=genai_types.HttpOptions(timeout=GEMINI_REQUEST_TIMEOUT_MS)

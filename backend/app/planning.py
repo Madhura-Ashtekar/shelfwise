@@ -5,10 +5,16 @@ spreadsheet), not machine learning:
 
 1. Forecast: 28-day average demand, adjusted by a damped trend (last 14 vs prior 14 days)
    and a day-of-week seasonality profile from the last 8 weeks.
-2. Safety stock: z * sigma_daily * sqrt(lead time), for a 95% cycle service level.
-3. Reorder point: forecast demand over the lead time + safety stock.
-4. Order quantity (order-up-to): demand over lead time + review period + safety stock,
-   minus the inventory position, rounded up to the case pack and at least the MOQ.
+2. Safety stock for a 95% cycle service level, covering both demand swings and late deliveries:
+   z * sqrt((L + R) * sigma_daily^2 + avg_daily^2 * sigma_lead_time^2).
+3. Reorder point (periodic review): forecast demand over lead time L + review period R, plus
+   safety stock. Orders are reviewed weekly, so stock must last until the next review's order
+   arrives, not just one lead time.
+4. Order quantity (order-up-to): demand over L + R + ORDER_COVER_DAYS + safety stock, minus the
+   inventory position, rounded up to the case pack and at least the MOQ.
+
+The review period and the lead-time term came out of the backtest (app/backtest.py): planning
+for one lead time only lost ~11% of sales when orders were reviewed weekly.
 
 The LLM agent never does this arithmetic; it reads the results and decides/explains.
 """
@@ -20,7 +26,8 @@ from datetime import date, timedelta
 from enum import StrEnum
 
 SERVICE_LEVEL_Z = 1.645  # 95% cycle service level
-REVIEW_PERIOD_DAYS = 14  # how often the planner reviews orders
+REVIEW_PERIOD_DAYS = 7  # the planning review runs weekly
+ORDER_COVER_DAYS = 21  # each order adds about three weeks of stock beyond the next review
 OVERSTOCK_DAYS = 150  # more on-hand cover than this ties up cash
 FORECAST_HORIZON_DAYS = 180
 
@@ -41,6 +48,7 @@ class PlanningInput:
     lead_time_days: int
     case_pack: int = 1
     moq: int = 1
+    lead_time_std_days: float = 0.0  # spread of the supplier's actual delivery times, if known
 
 
 @dataclass
@@ -85,30 +93,56 @@ def trend_ratio(history: list[float]) -> float:
     return max(0.7, min(1.5, recent / prior))
 
 
-def forecast(history: list[float], as_of: date, horizon: int = FORECAST_HORIZON_DAYS) -> list[tuple[date, float]]:
+def forecast(
+    history: list[float],
+    as_of: date,
+    horizon: int = FORECAST_HORIZON_DAYS,
+    *,
+    use_trend: bool = True,
+    use_weekday: bool = True,
+) -> list[tuple[date, float]]:
+    """use_trend / use_weekday exist so the backtest can measure what each adjustment is worth."""
     if not history:
         return [(as_of + timedelta(days=i), 0.0) for i in range(horizon)]
     base = statistics.fmean(history[-28:])
-    damped = base * (1 + 0.5 * (trend_ratio(history) - 1))  # apply half the recent momentum
-    profile = weekday_profile(history, as_of)
+    trend = trend_ratio(history) if use_trend else 1.0
+    damped = base * (1 + 0.5 * (trend - 1))  # apply half the recent momentum
+    profile = weekday_profile(history, as_of) if use_weekday else [1.0] * 7
     return [(d, damped * profile[d.weekday()]) for d in (as_of + timedelta(days=i) for i in range(horizon))]
+
+
+MIN_DELIVERIES = 3  # deliveries needed before observed lead times override the quoted one
+
+
+def effective_lead_time(quoted_days: int, observed_days: list[float]) -> tuple[int, float]:
+    """(lead time to plan with, its standard deviation) from the supplier's actual deliveries.
+
+    Plans with the quoted lead time until there are a few deliveries, then with the observed
+    average if that is longer (a supplier that is usually late), and adds the observed spread
+    to safety stock.
+    """
+    if len(observed_days) < MIN_DELIVERIES:
+        return quoted_days, 0.0
+    mean = statistics.fmean(observed_days)
+    return max(quoted_days, math.ceil(mean)), statistics.pstdev(observed_days)
 
 
 def round_up(qty: float, multiple: int) -> int:
     return int(math.ceil(qty / multiple) * multiple) if qty > 0 else 0
 
 
-def plan(inp: PlanningInput) -> PlanningResult:
-    fc = forecast(inp.history, inp.as_of)
+def plan(inp: PlanningInput, *, use_trend: bool = True, use_weekday: bool = True) -> PlanningResult:
+    fc = forecast(inp.history, inp.as_of, use_trend=use_trend, use_weekday=use_weekday)
     daily = [u for _, u in fc]
     recent = inp.history[-28:]
     avg = statistics.fmean(daily[:28]) if daily else 0.0
     sigma = statistics.pstdev(recent) if len(recent) >= 2 else 0.0
 
     lead = inp.lead_time_days
-    safety_stock = round(SERVICE_LEVEL_Z * sigma * math.sqrt(lead))
+    protected = lead + REVIEW_PERIOD_DAYS  # stock must last until an order placed next review arrives
+    safety_stock = round(SERVICE_LEVEL_Z * math.sqrt(protected * sigma**2 + (avg * inp.lead_time_std_days) ** 2))
     lead_time_demand = round(sum(daily[:lead]))
-    reorder_point = lead_time_demand + safety_stock
+    reorder_point = round(sum(daily[:protected])) + safety_stock
     position = inp.on_hand + inp.on_order
 
     # Walk the forecast forward to find when on-hand stock runs out.
@@ -134,7 +168,7 @@ def plan(inp: PlanningInput) -> PlanningResult:
 
     recommended = 0
     if status in (Status.CRITICAL, Status.REORDER):
-        order_up_to = sum(daily[: lead + REVIEW_PERIOD_DAYS]) + safety_stock
+        order_up_to = sum(daily[: protected + ORDER_COVER_DAYS]) + safety_stock
         recommended = max(round_up(order_up_to - position, inp.case_pack), inp.moq)
 
     return PlanningResult(

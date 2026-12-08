@@ -30,9 +30,7 @@ class Settings(BaseSettings):
     signup_enabled: bool = True
     signups_per_ip_per_hour: int = 5
 
-    # Planning agent. The first provider with a key wins; with neither, it runs rule-based.
-    anthropic_api_key: str | None = None
-    agent_model: str = "claude-opus-5-5"
+    # Planning agent. Without a Gemini key it runs rule-based.
     gemini_api_key: str | None = None  # Google AI Studio key: has a free tier
     gemini_model: str = "gemini-3.5-flash-lite"
     agent_max_turns: int = 12
@@ -55,8 +53,6 @@ class Settings(BaseSettings):
     @property
     def ai_provider(self) -> tuple[str, str] | None:
         """(provider, model) for LLM runs, or None for rule-based only."""
-        if self.anthropic_api_key:
-            return "anthropic", self.agent_model
         if self.gemini_api_key:
             return "gemini", self.gemini_model
         return None
